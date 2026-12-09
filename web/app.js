@@ -1,3 +1,5 @@
+import { toast, typing, prefs } from "./ui.js";
+
 const STAGES = {
   classify: { label: "Analyzing image", from: 0.0, to: 0.08 },
   palettes: { label: "Finding colors", from: 0.08, to: 0.15 },
@@ -22,25 +24,32 @@ let currentSvg = null;
 let currentName = "image";
 let originalUrl = null;
 
+// Bumped by every new result and every edit. Paint 3D compares it with the revision its artwork
+// came from and re-reads the artwork when it changed.
+let vectorRev = 0;
 
 function startWorker() {
   if (worker) worker.terminate();
   worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
   worker.onmessage = onWorkerMessage;
+  // Exports waiting on the old worker never get an answer.
+  for (const resolve of exports.values()) resolve(null);
+  exports.clear();
 }
 
 function setProgress(fraction, text) {
   $("bar-fill").style.width = `${Math.round(fraction * 100)}%`;
   $("stage").textContent = text;
+  if (waiter && studio && converting) studio.setPending(queue.length + 1, `Vectorizing ${Math.round(fraction * 100)}%`);
 }
 
 function onWorkerMessage(event) {
   const msg = event.data;
-  if (msg.type === "exported") {
-    if (msg.id === exportJob && exportResolve) {
-      exportResolve(msg.svg);
-      exportResolve = null;
-    }
+  if (exports.has(msg.id)) {
+    const resolve = exports.get(msg.id);
+    exports.delete(msg.id);
+    if (msg.type === "error") toast(`Could not write the SVG: ${msg.message}`, { error: true });
+    resolve(msg.type === "exported" ? msg.svg : null);
     return;
   }
   if (msg.id !== jobId) return;
@@ -52,6 +61,8 @@ function onWorkerMessage(event) {
     currentSvg = msg.svg;
     window.__lastSvg = msg.svg;  // read by tests/browser_check.mjs
     result.innerHTML = msg.svg;
+    result.classList.remove("stale");
+    $("colorchips").classList.remove("busy");
     const svgEl = result.querySelector("svg");
     if (svgEl) {
       svgEl.removeAttribute("width");
@@ -61,155 +72,371 @@ function onWorkerMessage(event) {
     setupEditing(i);
     if (i.width !== msg.width || i.height !== msg.height)
       $("fdims").textContent = `${msg.width} × ${msg.height}px, vectorized at ${i.width} × ${i.height}px`;
+    else $("fdims").textContent = `${msg.width} × ${msg.height}px`;
     const kind = { 0: "Photo", 1: "Logo, anti-aliased", 2: "Logo, hard edges" }[i.classification[0]] || "";
     const quality = ["high", "medium", "low"][i.classification[1]] || "";
     $("summary").textContent = `· ${kind}, ${quality} detail · ${i.shapes} shapes · ${i.curves} curves`;
+    $("autonote").textContent = colorsChoice ? "" : msg.colors ? `Auto picked ${msg.colors}` : "Auto: full color";
+    updateSizeNote(msg.width * msg.height);
     setProgress(1, `Done in ${((performance.now() - started) / 1000).toFixed(1)} s`);
     $("progress").classList.add("done");
     downloadBtn.disabled = false;
+    $("exportmore").disabled = false;
     $("to3d").disabled = false;
-    studio?.setSvgSource(svgForStudio);
+    if (restoring) restoreEdits();
+    if (waiter) {
+      const w = waiter;
+      waiter = null;
+      w(true);
+    } else if (paintMode && studio) studio.shown();
   } else if (msg.type === "error") {
     converting = false;
+    restoring = null;
+    result.classList.remove("stale");
+    $("colorchips").classList.remove("busy");
     setProgress(0, `Failed: ${msg.message}`);
     $("progress").classList.add("error");
+    toast(`Could not vectorize ${currentFile?.name || "this image"}: ${msg.message}`, { error: true });
+    if (waiter) {
+      const w = waiter;
+      waiter = null;
+      w(false);
+    }
   }
 }
 
 let started = 0;
 
-// Image size limits: shrinkImageAsNeeded (the "Small" choice) and the memory cap of capImageSize,
-// which is 20 megapixels on any machine with enough memory.
+// Image size limits. Large images are shrunk to SMALL_MAX_PIXELS first (fast, and plenty for most
+// artwork); "Use full size" converts again with the memory cap of capImageSize, which is
+// 20 megapixels on any machine with enough memory.
 const SMALL_MAX_PIXELS = 1600000;
 const LARGE_MAX_PIXELS = 20000000;
 
-function imageSize(file) {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () => resolve({ w: img.naturalWidth, h: img.naturalHeight });
-    img.onerror = () => resolve(null);
-    img.src = URL.createObjectURL(file);
-  });
-}
-
-function askSize(pixels) {
-  return new Promise((resolve) => {
-    const box = $("sizechoice");
-    $("megapixels").textContent = (pixels / 1e6).toFixed(1);
-    box.hidden = false;
-    $("progress").hidden = true;
-    const done = (value) => {
-      box.hidden = true;
-      $("progress").hidden = false;
-      resolve(value);
-    };
-    $("small").onclick = () => done(SMALL_MAX_PIXELS);
-    $("large").onclick = () => done(LARGE_MAX_PIXELS);
-  });
-}
-
 let currentFile = null;
-let currentMaxPixels = 0;
+let currentMaxPixels = SMALL_MAX_PIXELS;
 let converting = false;
+let colorsChoice = 0;  // 0 = Auto; kept for the next image of this visit
+// The Paint 3D library item this image is (edits here update it), or null.
+let linkedItemId = null;
+// Edits to put back once the conversion is done ("Edit in Vectorize"): {itemId, orig, removed, color}.
+let restoring = null;
 
-// maxPixels: the size choice already made for this file (re-converting with another color count).
-async function handleFile(file, maxPixels = 0) {
+const isImage = (f) => /^image\/(?!svg)/.test(f.type) || /\.(png|jpe?g|bmp|gif|webp|tga)$/i.test(f.name);
+
+function updateSizeNote(pixels) {
+  const note = $("sizenote");
+  const big = pixels > SMALL_MAX_PIXELS;
+  note.hidden = !big;
+  if (!big) return;
+  const mp = (pixels / 1e6).toFixed(1);
+  if (currentMaxPixels === SMALL_MAX_PIXELS) {
+    note.innerHTML = `Shrunk from ${mp} MP for speed. <button type="button" class="link">Use full size</button> (slower, more detail)`;
+    note.querySelector("button").onclick = () => convertAgain({ maxPixels: LARGE_MAX_PIXELS });
+  } else {
+    note.innerHTML = `Full size (${mp} MP). <button type="button" class="link">Shrink</button> (faster, smoother)`;
+    note.querySelector("button").onclick = () => convertAgain({ maxPixels: SMALL_MAX_PIXELS });
+  }
+}
+
+// Shows the Vectorize work area, or (in Paint 3D) makes sure it is there when the user goes back.
+function showWork() {
+  if (paintMode) workShown = true;
+  else {
+    drop.hidden = true;
+    work.hidden = false;
+  }
+}
+
+// A new image file: show it and convert it. link: the library item it is (see linkedItemId).
+async function handleFile(file, { maxPixels = SMALL_MAX_PIXELS, link = null } = {}) {
   if (!file) return;
-  if (!/^image\//.test(file.type) && !/\.(png|jpe?g|bmp|gif|webp|tga)$/i.test(file.name)) {
-    alert("Please choose an image file.");
+  if (!isImage(file)) {
+    toast("Please choose an image file (PNG, JPEG, BMP, GIF or WebP).", { error: true });
     return;
   }
+  // The library item being edited keeps the edits made since Paint 3D last looked.
+  if (linkedItemId && studio) await studio.syncLinked();
+  setLink(link);
   currentName = file.name.replace(/\.[^.]+$/, "") || "image";
+  currentFile = file;
+  currentMaxPixels = maxPixels;
   currentSvg = null;
   edits = null;
   $("editpanel").hidden = true;
   downloadBtn.disabled = true;
+  $("exportmore").disabled = true;
   $("to3d").disabled = true;
   result.innerHTML = "";
   $("summary").textContent = "";
-  $("progress").classList.remove("done", "error");
+  $("sizenote").hidden = true;
   if (originalUrl) URL.revokeObjectURL(originalUrl);
   originalUrl = URL.createObjectURL(file);
   const img = $("original");
   img.src = originalUrl;
   img.onload = () => {
-    $("fdims").textContent = `${img.naturalWidth} × ${img.naturalHeight}px`;
+    if (!currentSvg) $("fdims").textContent = `${img.naturalWidth} × ${img.naturalHeight}px`;
   };
   $("fname").textContent = file.name;
-  drop.hidden = true;
-  work.hidden = false;
+  $("fname").title = file.name;
+  showWork();
+  convert();
+}
+
+// Converts currentFile with the current color choice and size limit.
+async function convert() {
+  $("progress").classList.remove("done", "error");
   setProgress(0, "Loading engine…");
-
-  if (!maxPixels) {
-    const size = await imageSize(file);
-    maxPixels = LARGE_MAX_PIXELS;
-    if (size && size.w * size.h > SMALL_MAX_PIXELS) maxPixels = await askSize(size.w * size.h);
-  }
-  currentFile = file;
-  currentMaxPixels = maxPixels;
-
-  const bytes = await file.arrayBuffer();
-  const colors = Number($("numcolors").value);
+  const bytes = await currentFile.arrayBuffer();
   jobId += 1;
   started = performance.now();
   // A conversion still running cannot be interrupted inside the engine; restart the worker instead.
   if (!worker || converting) startWorker();
   converting = true;
-  worker.postMessage({ id: jobId, name: file.name, bytes, maxPixels, colors }, [bytes]);
+  worker.postMessage({ id: jobId, name: currentFile.name, bytes, maxPixels: currentMaxPixels, colors: colorsChoice }, [bytes]);
 }
 
-// The Colors dropdown exists twice (upload box, edit panel); keep them the same.
-for (const [from, to] of [["numcolors", "numcolors2"], ["numcolors2", "numcolors"]])
-  $(from).addEventListener("change", () => ($(to).value = $(from).value));
+// The same image again with another color count or size. The old result stays on screen (faded)
+// until the new one is ready. Returns false when the user keeps the edits instead.
+function convertAgain({ colors = colorsChoice, maxPixels = currentMaxPixels } = {}) {
+  if (!currentFile) return false;
+  if (edits && hasEdits() && !confirm("Converting again discards your edits. Continue?")) return false;
+  cancelQueue();
+  colorsChoice = colors;
+  currentMaxPixels = maxPixels;
+  if (result.querySelector("svg")) result.classList.add("stale");
+  $("colorchips").classList.add("busy");
+  convert();
+  return true;
+}
 
-$("reconvert").addEventListener("click", () => {
-  if (!currentFile) return;
-  if (hasEdits() && !confirm("Reconverting discards your edits. Continue?")) return;
-  handleFile(currentFile, currentMaxPixels);
-});
-
-function reset() {
-  // A running job cannot be interrupted inside the engine; restart the worker instead.
-  if (converting && worker) {
-    startWorker();
-    converting = false;
+// Colors: one click converts again.
+function showColorsChoice() {
+  for (const b of $("colorchips").querySelectorAll("button")) {
+    const on = Number(b.dataset.colors) === colorsChoice;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-checked", String(on));
+    b.setAttribute("role", "radio");
   }
-  work.hidden = true;
-  drop.hidden = false;
-  fileInput.value = "";
-  drop.focus();
 }
+$("colorchips").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-colors]");
+  if (!b) return;
+  const n = Number(b.dataset.colors);
+  if (n === colorsChoice && !converting) return;
+  if (!convertAgain({ colors: n })) return;
+  showColorsChoice();
+});
+showColorsChoice();
 
-$("browse").addEventListener("click", () => fileInput.click());
+$("browse").addEventListener("click", (e) => {
+  e.stopPropagation();
+  fileInput.click();
+});
+$("gopaint").addEventListener("click", (e) => {
+  e.stopPropagation();
+  setMode(true);
+});
 drop.addEventListener("click", (e) => {
-  if (e.target.closest(".options")) return;  // the Colors dropdown
-  if (e.target === drop || e.target.closest(".drop-inner")) fileInput.click();
+  if (e.target.closest("button")) return;
+  fileInput.click();
 });
 drop.addEventListener("keydown", (e) => {
-  if (e.target !== drop) return;  // keys in the Colors dropdown
-  if (e.key === "Enter" || e.key === " ") fileInput.click();
+  if (e.target !== drop) return;
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    fileInput.click();
+  }
 });
-fileInput.addEventListener("change", () => handleFile(fileInput.files[0]));
-["dragenter", "dragover"].forEach((t) =>
-  drop.addEventListener(t, (e) => {
-    e.preventDefault();
-    drop.classList.add("over");
-  }),
-);
-["dragleave", "drop"].forEach((t) =>
-  drop.addEventListener(t, (e) => {
-    e.preventDefault();
-    drop.classList.remove("over");
-  }),
-);
-drop.addEventListener("drop", (e) => handleFile(e.dataTransfer.files[0]));
-document.addEventListener("paste", (e) => {
-  if (paintMode) return;
-  const item = [...(e.clipboardData?.items || [])].find((i) => i.type.startsWith("image/"));
-  if (item) handleFile(item.getAsFile());
+fileInput.addEventListener("change", () => {
+  const files = [...fileInput.files];
+  fileInput.value = "";
+  if (files.length) openFiles(files);
+});
+$("another").addEventListener("click", () => fileInput.click());
+
+// --- Opening files: drop anywhere, paste, Ctrl+O --------------------------------------------
+//
+// One image in Vectorize is vectorized there. STL / STEP models go to Paint 3D, and so does
+// artwork dropped in Paint 3D, several images at once or images together with a model: images are
+// vectorized one after another (background left out) and added to the library with the SVGs.
+
+const kindOf = (f) =>
+  /\.(stl|step|stp)$/i.test(f.name) ? "model" : /\.svg$/i.test(f.name) || f.type === "image/svg+xml" ? "svg" : isImage(f) ? "image" : null;
+
+// at: the client point the files were dropped at (artwork dropped on the model goes there).
+async function openFiles(files, { at = null } = {}) {
+  const model = files.find((f) => kindOf(f) === "model");
+  const art = files.filter((f) => kindOf(f) === "svg" || kindOf(f) === "image");
+  if (!model && !art.length) {
+    toast("This file type can't be opened here. Use an image, an SVG, or an STL or STEP model.", { error: true });
+    return;
+  }
+  if (!model && !paintMode && art.length === 1 && kindOf(art[0]) === "image") {
+    cancelQueue();
+    handleFile(art[0]);
+    return;
+  }
+  if (!(await setMode(true))) return;
+  // One artwork goes on the model as well (once the model is open, when it comes with one).
+  if (art.length) addToLibrary(art, { place: art.length === 1, at: model ? null : at });
+  if (model) await studio.loadModelFile(model);
+}
+
+// --- The Paint 3D library ----------------------------------------------------------------------
+
+const queue = [];  // images waiting to be vectorized for the library: {file, place, at}
+let queueRunning = false;
+let waiter = null;  // resolves with true / false when the conversion for the queue is done / failed
+
+function setLink(id) {
+  linkedItemId = id;
+  $("libbadge").hidden = !id;
+  $("to3dlabel").textContent = id ? "Back to Paint 3D" : "Add to Paint 3D";
+}
+
+// Edits in Vectorize that would be lost by opening another image there.
+const unsavedEdits = () => !linkedItemId && edits && !converting && hasEdits();
+
+async function addToLibrary(files, { place = false, at = null } = {}) {
+  const images = files.filter((f) => kindOf(f) === "image");
+  if (images.length && unsavedEdits() && !confirm("The image in Vectorize has edits that are not in the library. Open these images instead?")) {
+    files = files.filter((f) => kindOf(f) === "svg");
+    images.length = 0;
+  }
+  for (const f of files) {
+    if (kindOf(f) === "svg") studio.addArtwork({ name: f.name, svg: await f.text() }, { place, at });
+  }
+  if (!images.length) return;
+  queue.push(...images.map((file) => ({ file, place, at })));
+  if (queueRunning) studio.setPending(queue.length + 1);
+  else runQueue();
+}
+
+async function runQueue() {
+  queueRunning = true;
+  let added = 0, lastBg = false;
+  try {
+    while (queue.length) {
+      const job = queue.shift();
+      studio.setPending(queue.length + 1);
+      const ok = await new Promise((resolve) => {
+        waiter = resolve;
+        handleFile(job.file);
+      });
+      if (!ok) continue;
+      // Artwork for a model rarely wants its background rectangle.
+      lastBg = removeBackground({ quiet: true }) > 0;
+      const got = await svgForStudio();
+      if (got && studio.addArtwork(got, { place: job.place, at: job.at, link: true })) added++;
+    }
+  } finally {
+    queueRunning = false;
+    waiter = null;
+    studio.setPending(0);
+  }
+  if (added === 1 && lastBg)
+    toast("Vectorized and added to the library. The background was left out.", {
+      action: "Keep background",
+      onAction: () => {
+        undo();
+        studio.syncLinked();
+      },
+    });
+  else if (added > 1) toast(`${added} images vectorized and added to the library, backgrounds left out. Edit in Vectorize changes one.`);
+}
+
+// Opening another image in Vectorize stops the images still waiting for the library.
+function cancelQueue() {
+  if (!queueRunning) return;
+  const n = queue.length + 1;
+  queue.length = 0;
+  const w = waiter;
+  waiter = null;
+  w?.(false);
+  toast(`Stopped vectorizing ${n === 1 ? "an image" : `${n} images`} for the library.`);
+}
+
+// "Edit in Vectorize": the item's image is vectorized again with the same settings and its edits
+// are put back.
+async function editItem(item) {
+  const s = item.source;
+  if (!s) return;
+  if (linkedItemId === item.id && currentSvg) {
+    setMode(false);
+    return;
+  }
+  if (unsavedEdits() && !confirm("The image in Vectorize has edits that are not in the library. Open this one instead?")) return;
+  cancelQueue();
+  colorsChoice = s.colors;
+  showColorsChoice();
+  await setMode(false);
+  restoring = { itemId: item.id, orig: s.orig, removed: s.removed, color: s.color };
+  handleFile(new File([s.blob], s.name, { type: s.type }), { maxPixels: s.maxPixels, link: item.id });
+}
+
+function restoreEdits() {
+  const r = restoring;
+  restoring = null;
+  if (r.itemId !== linkedItemId) return;
+  // Only when the image came out the same as before (the edits are per shape).
+  const same = r.orig.length === edits.n && r.orig.every((c, k) => c === edits.orig[k]);
+  if (same) {
+    edits.removed.set(r.removed);
+    r.color.forEach((c, k) => (edits.color[k] = c));
+    refresh();
+  } else if (r.removed.some((b) => b) || r.color.some((c, k) => c !== r.orig[k])) {
+    toast("The earlier edits could not be put back (the image came out differently). Edits you make now update the library artwork.", { error: true, timeout: 10000 });
+  }
+  // Paint 3D keeps its artwork until something is changed here.
+  studio?.setItemRev(r.itemId, vectorRev);
+}
+
+let dragDepth = 0;
+const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
+window.addEventListener("dragenter", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth++;
+  $("dropzone").hidden = false;
+});
+window.addEventListener("dragover", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = "copy";
+});
+window.addEventListener("dragleave", (e) => {
+  if (!hasFiles(e)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) $("dropzone").hidden = true;
+});
+window.addEventListener("drop", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  $("dropzone").hidden = true;
+  openFiles([...e.dataTransfer.files], { at: { x: e.clientX, y: e.clientY } });
 });
 
-$("another").addEventListener("click", reset);
+document.addEventListener("paste", (e) => {
+  if (typing(e)) return;
+  const items = [...(e.clipboardData?.items || [])];
+  const item = items.find((i) => i.kind === "file" && i.type.startsWith("image/") && i.type !== "image/svg+xml");
+  if (item) {
+    e.preventDefault();
+    const f = item.getAsFile();
+    const ext = (item.type.split("/")[1] || "png").replace("jpeg", "jpg");
+    openFiles([new File([f], f.name && f.name !== "image.png" ? f.name : `pasted.${ext}`, { type: item.type })]);
+    return;
+  }
+  const text = e.clipboardData?.getData("text/plain") || "";
+  if (/^\s*(<\?xml[^>]*>\s*)?(<!--[\s\S]*?-->\s*)*(<!DOCTYPE[^>]*>\s*)?<svg[\s>]/i.test(text)) {
+    e.preventDefault();
+    setMode(true).then((ok) => ok && studio.addArtwork({ name: "pasted.svg", svg: text }, { place: true }));
+  }
+});
+
+// --- Download, copy, PNG -------------------------------------------------------------------
 
 // Shapes that touch share their edges exactly, but a renderer anti-aliases each <path> on its own:
 // along a shared edge both shapes only partly cover the edge pixels and the background shows
@@ -234,37 +461,109 @@ function mergeSameFillPaths(svg) {
   });
 }
 
-function saveSvg(svg) {
-  svg = mergeSameFillPaths(svg);
-  window.__savedSvg = svg;  // read by tests/remove_bg_check.mjs
-  // The SVG text is ASCII with CRLF line endings, exactly as the engine's SVG writer produces it.
-  const blob = new Blob([svg], { type: "image/svg+xml" });
+function saveBlob(blob, name) {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
-  a.download = `${currentName}.svg`;
+  a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
+function saveSvg(svg) {
+  window.__savedSvg = svg;  // read by tests/remove_bg_check.mjs
+  // The SVG text is ASCII with CRLF line endings, exactly as the engine's SVG writer produces it.
+  saveBlob(new Blob([svg], { type: "image/svg+xml" }), `${currentName}.svg`);
+}
+
 // The SVG as it would be downloaded (with the edits applied); null before a conversion is done.
-let exportResolve = null;
+const exports = new Map();  // export job id -> resolve
+let exportSeq = 0;
 function finalSvg() {
-  if (!currentSvg || !edits) return Promise.resolve(null);
+  if (!currentSvg || !edits || converting) return Promise.resolve(null);
   if (!hasEdits()) return Promise.resolve(mergeSameFillPaths(currentSvg));
   // Edited: the engine writes the SVG (same writer and number format as the unedited result).
   return new Promise((resolve) => {
-    exportJob = ++jobId;
-    exportResolve = (svg) => resolve(mergeSameFillPaths(svg));
+    const id = `export-${++exportSeq}`;
+    exports.set(id, (svg) => resolve(svg && mergeSameFillPaths(svg)));
     const colors = new Uint32Array(edits.n);
     for (let r = 0; r < edits.n; r++)
       if (edits.color[r] && edits.color[r] !== edits.orig[r]) colors[r] = 0x1000000 | parseInt(edits.color[r].slice(1), 16);
-    worker.postMessage({ id: exportJob, kind: "export", flags: edits.removed.slice(), colors });
+    worker.postMessage({ id, kind: "export", flags: edits.removed.slice(), colors });
   });
 }
 
-downloadBtn.addEventListener("click", async () => {
+async function download() {
   const svg = await finalSvg();
   if (svg) saveSvg(svg);
+}
+downloadBtn.addEventListener("click", download);
+
+async function copySvg() {
+  const svg = await finalSvg();
+  if (!svg) return;
+  try {
+    await navigator.clipboard.writeText(svg);
+    toast("SVG code copied to the clipboard.");
+  } catch {
+    toast("The browser did not allow copying. Use Download SVG instead.", { error: true });
+  }
+}
+
+async function downloadPng() {
+  const svg = await finalSvg();
+  const vb = result.querySelector("svg")?.viewBox.baseVal;
+  if (!svg || !vb?.width) return;
+  // Twice the original image size (at least 2048 px on the long side, at most 8192).
+  const img0 = $("original");
+  const long = Math.min(8192, Math.max(2048, 2 * Math.max(img0.naturalWidth, img0.naturalHeight)));
+  const scale = long / Math.max(vb.width, vb.height);
+  const w = Math.round(vb.width * scale), h = Math.round(vb.height * scale);
+  const sized = svg.replace(/<svg\b[^>]*>/, (tag) =>
+    tag.replace(/\swidth="[^"]*"/, ` width="${w}"`).replace(/\sheight="[^"]*"/, ` height="${h}"`));
+  const url = URL.createObjectURL(new Blob([sized], { type: "image/svg+xml" }));
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    canvas.getContext("2d").drawImage(img, 0, 0, w, h);
+    const blob = await new Promise((r) => canvas.toBlob(r, "image/png"));
+    if (!blob) throw new Error("too large");
+    saveBlob(blob, `${currentName}.png`);
+  } catch (err) {
+    toast(`Could not make the PNG (${err.message}).`, { error: true });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function toggleMenu(open = $("exportmenu").hidden) {
+  $("exportmenu").hidden = !open;
+  $("exportmore").setAttribute("aria-expanded", String(open));
+  if (open) $("exportmenu").querySelector("button").focus();
+}
+$("exportmore").addEventListener("click", (e) => {
+  e.stopPropagation();
+  toggleMenu();
+});
+document.addEventListener("click", (e) => {
+  if (!$("exportmenu").hidden && !e.target.closest("#exportsplit")) toggleMenu(false);
+});
+$("exportmenu").addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    toggleMenu(false);
+    $("exportmore").focus();
+  }
+});
+$("copysvg").addEventListener("click", () => {
+  toggleMenu(false);
+  copySvg();
+});
+$("downloadpng").addEventListener("click", () => {
+  toggleMenu(false);
+  downloadPng();
 });
 
 // --- Paint 3D mode (studio/studio.js, loaded on first use) ----------------------------------------
@@ -273,45 +572,78 @@ let studio = null;
 let paintMode = false;
 let workShown = false;
 
+// The vectorized image for Paint 3D: the SVG with the edits applied, and what is needed to open it
+// in Vectorize again (the image, settings and edits).
 async function svgForStudio() {
+  const rev = vectorRev;
   const svg = await finalSvg();
-  return svg ? { svg, name: `${currentName}.svg` } : null;
+  if (!svg) return null;
+  const source = {
+    blob: currentFile, name: currentFile.name, type: currentFile.type, colors: colorsChoice, maxPixels: currentMaxPixels,
+    orig: edits.orig.slice(), removed: edits.removed.slice(), color: edits.color.slice(),
+  };
+  return { svg, name: `${currentName}.svg`, rev, source };
 }
 
+async function loadStudio() {
+  if (studio) return studio;
+  try {
+    const mod = await import("./studio/studio.js");
+    mod.connect({
+      getSvg: svgForStudio,
+      revision: () => (currentSvg && edits && !converting ? vectorRev : 0),
+      linkedId: () => linkedItemId,
+      link: setLink,
+      edit: editItem,
+      addFiles: (files) => addToLibrary(files),
+    });
+    studio = mod;
+  } catch (err) {
+    console.error(err);
+    toast(`The 3D painter could not be loaded: ${err.message}`, { error: true });
+  }
+  return studio;
+}
+
+// Returns false when Paint 3D could not be loaded.
 async function setMode(paint) {
-  paintMode = paint;
-  $("mode-vector").classList.toggle("on", !paint);
-  $("mode-paint").classList.toggle("on", paint);
-  $("mode-vector").setAttribute("aria-selected", String(!paint));
-  $("mode-paint").setAttribute("aria-selected", String(paint));
-  document.body.classList.toggle("paint-mode", paint);
-  $("studio").hidden = !paint;
-  // The Vectorize view comes back as it was (upload box or result).
-  if (paint) {
-    if (!drop.hidden || !work.hidden) workShown = !work.hidden;
-    drop.hidden = work.hidden = true;
-  } else {
-    work.hidden = !workShown;
-    drop.hidden = workShown;
-  }
-  if (paint && !studio) {
-    try {
-      studio = await import("./studio/studio.js");
-    } catch (err) {
-      console.error(err);
-      alert(`The 3D painter could not be loaded: ${err.message}`);
-      return;
+  if (paint && !(await loadStudio())) return false;
+  if (paint !== paintMode) {
+    paintMode = paint;
+    $("mode-vector").classList.toggle("on", !paint);
+    $("mode-paint").classList.toggle("on", paint);
+    $("mode-vector").setAttribute("aria-selected", String(!paint));
+    $("mode-paint").setAttribute("aria-selected", String(paint));
+    document.body.classList.toggle("paint-mode", paint);
+    $("studio").hidden = !paint;
+    toggleMenu(false);
+    // The Vectorize view comes back as it was (upload box or result).
+    if (paint) {
+      workShown = !work.hidden;
+      drop.hidden = work.hidden = true;
+    } else {
+      work.hidden = !workShown;
+      drop.hidden = workShown;
     }
-    if (currentSvg) studio.setSvgSource(svgForStudio);
+    prefs.set("mode", paint ? "paint" : "vector");
   }
-  if (paint) studio.shown();
+  if (paint) await studio.shown();
+  return true;
 }
 $("mode-vector").addEventListener("click", () => setMode(false));
 $("mode-paint").addEventListener("click", () => setMode(true));
 $("to3d").addEventListener("click", async () => {
-  await setMode(true);
-  const got = await svgForStudio();
-  if (got && studio) studio.useSvg(got.svg, got.name);
+  const bg = findBackground();
+  if (!(await setMode(true))) return;
+  await studio.useVectorized();
+  if (bg?.changes.length)
+    toast("The artwork still has its background, so it will be painted as a rectangle.", {
+      action: "Remove background",
+      onAction: () => {
+        removeBackground();
+        studio?.syncLinked();
+      },
+    });
 });
 
 // --- Editing: remove background, recolor, merge colors, paint shapes ------------------------
@@ -323,8 +655,6 @@ $("to3d").addEventListener("click", async () => {
 
 let edits = null;  // {n, orig[], color[], removed: Uint8Array, undo[], redo[]}
 let tool = "select";
-let exportJob = 0;
-let previewBase = null;  // colors before a live color-picker preview
 
 const pathsOf = () => [...result.querySelectorAll("path")];
 const pathsByRegion = new Map();
@@ -337,6 +667,7 @@ function setupEditing(info) {
   const n = info.shapes;
   edits = { n, orig: new Array(n).fill(null), color: new Array(n).fill(null), removed: new Uint8Array(n), undo: [], redo: [] };
   pathsByRegion.clear();
+  checked.clear();
   pathsOf().forEach((p, k) => {
     const r = info.pathRegions[k];
     p.dataset.region = r;
@@ -344,7 +675,7 @@ function setupEditing(info) {
     edits.orig[r] = edits.color[r] = p.getAttribute("fill").toLowerCase();
   });
   $("editpanel").hidden = false;
-  setTool("select");
+  setTool(tool);
   refresh();
 }
 
@@ -353,12 +684,14 @@ function applyChanges(changes, useAfter) {
 }
 
 function commit(changes) {
+  if (!edits || converting) return false;
   changes = changes.filter((c) => c.before !== c.after);
-  if (!changes.length) return;
+  if (!changes.length) return false;
   applyChanges(changes, true);
   edits.undo.push(changes);
   edits.redo = [];
   refresh();
+  return true;
 }
 
 function undo() {
@@ -377,7 +710,7 @@ function redo() {
   refresh();
 }
 
-// Colors in use, most shapes first (removed shapes are not counted).
+// Colors in use, most shapes first; colors whose shapes are all removed come last (hidden).
 function palette() {
   const groups = new Map();
   for (const [r] of pathsByRegion) {
@@ -387,10 +720,11 @@ function palette() {
     g.regions.push(r);
     if (!edits.removed[r]) g.visible++;
   }
-  return [...groups.values()].filter((g) => g.visible > 0).sort((a, b) => b.visible - a.visible);
+  return [...groups.values()].sort((a, b) => b.visible - a.visible || b.regions.length - a.regions.length);
 }
 
 function refresh() {
+  vectorRev++;
   for (const [r, p] of pathsByRegion) {
     p.setAttribute("fill", edits.color[r]);
     p.classList.toggle("removed", edits.removed[r] === 1);
@@ -458,23 +792,30 @@ function updateHint() {
 }
 
 const checked = new Set();
+const EYE = `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 10s3-5.5 8-5.5S18 10 18 10s-3 5.5-8 5.5S2 10 2 10z"/><circle cx="10" cy="10" r="2.5"/></svg>`;
+const EYE_OFF = `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 3l14 14M8.2 5A8 8 0 0 1 10 4.5c5 0 8 5.5 8 5.5a14 14 0 0 1-2.4 3M12 15.2a7 7 0 0 1-2 .3c-5 0-8-5.5-8-5.5a14 14 0 0 1 3-3.6"/></svg>`;
 
 function renderPalette() {
   const list = $("colorlist");
   const groups = palette();
-  for (const c of [...checked]) if (!groups.some((g) => g.color === c)) checked.delete(c);
-  $("colorcount").textContent = `(${groups.length})`;
+  for (const c of [...checked]) if (!groups.some((g) => g.color === c && g.visible)) checked.delete(c);
+  $("colorcount").textContent = `(${groups.filter((g) => g.visible).length})`;
   list.replaceChildren(
     ...groups.map((g) => {
       const li = document.createElement("li");
+      const hidden = g.visible === 0;
       li.dataset.color = g.color;
+      li.classList.toggle("hidden", hidden);
+      const n = hidden ? g.regions.length : g.visible;
       li.innerHTML = `
-        <input type="checkbox" class="pick" aria-label="Select ${g.color} for merging">
+        <input type="checkbox" class="pick" aria-label="Select ${g.color} for merging" ${hidden ? "disabled" : ""}>
         <label class="swatch" title="Change this color everywhere">
           <input type="color" value="${g.color}">
         </label>
         <button type="button" class="name" title="Paint with this color">${g.color}</button>
-        <span class="count">${g.visible} shape${g.visible === 1 ? "" : "s"}</span>`;
+        <span class="count">${n} shape${n === 1 ? "" : "s"}</span>
+        <button type="button" class="eye" title="${hidden ? "Show" : "Hide"} every shape of this color"
+                aria-label="${hidden ? "Show" : "Hide"} ${g.color}">${hidden ? EYE_OFF : EYE}</button>`;
       li.querySelector(".swatch").style.background = g.color;
       const box = li.querySelector(".pick");
       box.checked = checked.has(g.color);
@@ -489,7 +830,11 @@ function renderPalette() {
         setPaintColor(g.color);
         setTool("paint");
       });
-      li.addEventListener("mouseenter", () => highlightColor(g.color));
+      li.querySelector(".eye").addEventListener("click", () => {
+        const after = hidden ? 0 : 1;
+        commit(g.regions.map((r) => ({ region: r, key: "removed", before: edits.removed[r], after })));
+      });
+      li.addEventListener("mouseenter", () => !hidden && highlightColor(g.color));
       li.addEventListener("mouseleave", () => highlightColor(null));
       return li;
     }),
@@ -503,13 +848,11 @@ function highlightColor(color) {
 }
 
 function previewRecolor(group, value) {
-  if (!previewBase) previewBase = { color: group.color };
   for (const r of group.regions) pathsByRegion.get(r).setAttribute("fill", value);
   scheduleUnderlay();
 }
 
 function finishRecolor(group, value) {
-  previewBase = null;
   value = value.toLowerCase();
   commit(group.regions.map((r) => ({ region: r, key: "color", before: edits.color[r], after: value })));
 }
@@ -533,6 +876,93 @@ $("resetedits").addEventListener("click", () => {
   }
   commit(changes);
 });
+
+// --- Remove background -----------------------------------------------------------------------
+//
+// The background is the color that covers most of the image's edges. Points just inside the
+// border are looked up in the visible shapes that reach an edge (topmost first); the shapes of the
+// winning color that reach an edge are removed. Shapes of that color inside the artwork (the
+// hole of an "O", a white highlight) stay, since they may be part of the design; the toast offers
+// to remove them too.
+
+// Shape geometry (getBBox) needs the result laid out; in Paint 3D the Vectorize view is hidden, so
+// lay it out invisibly for the measurement.
+function measured(fn) {
+  if (!work.hidden) return fn();
+  const { visibility, position, inset } = work.style;
+  Object.assign(work.style, { visibility: "hidden", position: "absolute", inset: "0" });
+  work.hidden = false;
+  try {
+    return fn();
+  } finally {
+    work.hidden = true;
+    Object.assign(work.style, { visibility, position, inset });
+  }
+}
+
+function findBackground() {
+  return measured(findBackgroundNow);
+}
+
+function findBackgroundNow() {
+  const svgEl = result.querySelector("svg");
+  if (!edits || converting || !svgEl) return null;
+  const vb = svgEl.viewBox.baseVal;
+  const { x: X, y: Y, width: W, height: H } = vb;
+  if (!(W > 0 && H > 0)) return null;
+  const eps = Math.max(W, H) * 0.002 + 0.5;
+  const edge = [];
+  for (const [r, p] of pathsByRegion) {
+    if (edits.removed[r]) continue;
+    const b = p.getBBox();
+    if (b.x <= X + eps || b.y <= Y + eps || b.x + b.width >= X + W - eps || b.y + b.height >= Y + H - eps) edge.push([r, p]);
+  }
+  edge.reverse();  // topmost first
+  const inset = Math.min(1, W / 4, H / 4);
+  const samples = [];
+  const per = 60;
+  for (let i = 0; i < per; i++) {
+    const t = (i + 0.5) / per;
+    samples.push([X + t * W, Y + inset], [X + t * W, Y + H - inset], [X + inset, Y + t * H], [X + W - inset, Y + t * H]);
+  }
+  const votes = new Map();
+  let hits = 0;
+  const pt = svgEl.createSVGPoint();
+  for (const [x, y] of samples) {
+    pt.x = x;
+    pt.y = y;
+    const hit = edge.find(([, p]) => p.isPointInFill(pt));
+    if (!hit) continue;
+    hits++;
+    const c = edits.color[hit[0]];
+    votes.set(c, (votes.get(c) || 0) + 1);
+  }
+  let color = null, n = 0;
+  for (const [c, k] of votes) if (k > n) [color, n] = [c, k];
+  if (!color || n < samples.length * 0.35) return { color: null, changes: [], transparent: hits < samples.length * 0.35 };
+  const changes = edge.filter(([r]) => edits.color[r] === color).map(([r]) => ({ region: r, key: "removed", before: 0, after: 1 }));
+  const inner = [...pathsByRegion.keys()].filter((r) => !edits.removed[r] && edits.color[r] === color && !changes.some((c) => c.region === r));
+  return { color, changes, inner };
+}
+
+// Returns the number of shapes removed.
+function removeBackground({ quiet = false } = {}) {
+  const bg = findBackground();
+  if (!bg) return 0;
+  if (!bg.changes.length) {
+    if (!quiet) toast(bg.transparent ? "The background is already transparent." : "No single background color found along the edges. Use the Remove tool (R) to click shapes.");
+    return 0;
+  }
+  commit(bg.changes);
+  if (!quiet) {
+    const more = bg.inner.length;
+    toast(more ? `Background removed. ${more} more shape${more === 1 ? " has" : "s have"} that color inside the artwork.` : "Background removed.", more
+      ? { action: `Remove ${more === 1 ? "it" : "those"} too`, onAction: () => commit(bg.inner.map((r) => ({ region: r, key: "removed", before: edits.removed[r], after: 1 }))) }
+      : { action: "Undo", onAction: undo });
+  }
+  return bg.changes.length;
+}
+$("removebgall").addEventListener("click", () => removeBackground());
 
 // The color that most of a shape's outline borders: points just outside the outline are looked up
 // in the other visible shapes (topmost first). Returns null when the background borders it most,
@@ -596,7 +1026,7 @@ document.querySelectorAll(".tools .tool").forEach((b) => b.addEventListener("cli
 $("undo").addEventListener("click", undo);
 $("redo").addEventListener("click", redo);
 result.addEventListener("click", (e) => {
-  if (!edits || tool === "select") return;
+  if (!edits || tool === "select" || converting) return;
   const path = e.target.closest("path");
   if (!path || path.dataset.region === undefined) return;
   const r = Number(path.dataset.region);
@@ -619,29 +1049,68 @@ result.addEventListener("click", (e) => {
     commit(changes);
   }
 });
-document.addEventListener("keydown", (e) => {
-  if (!edits || paintMode || !(e.ctrlKey || e.metaKey) || e.target.closest("input")) return;
-  const k = e.key.toLowerCase();
-  if (k === "z" && !e.shiftKey) {
-    e.preventDefault();
-    undo();
-  } else if (k === "y" || (k === "z" && e.shiftKey)) {
-    e.preventDefault();
-    redo();
-  }
+
+// --- Keyboard ------------------------------------------------------------------------------
+
+function setView(name) {
+  const b = document.querySelector(`.seg button[data-view="${name}"]`);
+  if (!b) return;
+  document.querySelectorAll(".seg button[data-view]").forEach((x) => x.classList.toggle("on", x === b));
+  panes.className = `panes ${name}`;
+  prefs.set("view", name);
+  requestAnimationFrame(() => {
+    const c = canvases.find((k) => contentOf(k));
+    if (c) clampView(contentOf(c));
+    applyView();
+  });
+}
+document.querySelectorAll(".seg button[data-view]").forEach((b) => b.addEventListener("click", () => setView(b.dataset.view)));
+
+const help = $("help");
+const showHelp = () => (help.open ? help.close() : help.showModal());
+$("helpbtn").addEventListener("click", showHelp);
+$("helpclose").addEventListener("click", () => help.close());
+help.addEventListener("click", (e) => {
+  if (e.target === help) help.close();  // click on the backdrop
 });
 
-document.querySelectorAll(".seg button").forEach((b) =>
-  b.addEventListener("click", () => {
-    document.querySelectorAll(".seg button").forEach((x) => x.classList.toggle("on", x === b));
-    panes.className = `panes ${b.dataset.view}`;
-    requestAnimationFrame(() => {
-      const c = canvases.find((k) => contentOf(k));
-      if (c) clampView(contentOf(c));
-      applyView();
-    });
-  }),
-);
+document.addEventListener("keydown", (e) => {
+  if (e.defaultPrevented || typing(e) || help.open) return;
+  const mod = e.ctrlKey || e.metaKey;
+  const k = e.key.toLowerCase();
+  if (!mod && !e.altKey && e.key === "?") {
+    e.preventDefault();
+    showHelp();
+    return;
+  }
+  if (mod && k === "o" && !e.shiftKey) {
+    e.preventDefault();
+    if (paintMode) $("modelfile").click();
+    else fileInput.click();
+    return;
+  }
+  if (paintMode) return;  // Paint 3D has its own keys (studio.js)
+  if (mod) {
+    if (k === "z" && !e.shiftKey) undo();
+    else if (k === "y" || (k === "z" && e.shiftKey)) redo();
+    else if (k === "s" && !e.shiftKey) download();
+    else return;
+    e.preventDefault();
+    return;
+  }
+  if (e.altKey || work.hidden) return;
+  if (e.target.closest?.("button") && (e.key === "Enter" || e.key === " ")) return;
+  const tools = { v: "select", r: "remove", f: "fill", p: "paint" };
+  if (tools[k] && edits) setTool(tools[k]);
+  else if (e.key === "Escape" && edits) setTool("select");
+  else if (k === "b" && edits) removeBackground();
+  else if (["1", "2", "3"].includes(e.key)) setView(["side", "result", "outline"][Number(e.key) - 1]);
+  else if (e.key === "+" || e.key === "=") zoomButton(1.5);
+  else if (e.key === "-" || e.key === "_") zoomButton(1 / 1.5);
+  else if (e.key === "0") resetView();
+  else return;
+  e.preventDefault();
+});
 
 // --- Zoom and pan, shared by the Original and Vector views ---------------------------------------
 //
@@ -699,7 +1168,7 @@ function resetView() {
 }
 
 function zoomButton(factor) {
-  const c = canvases.find((k) => contentOf(k));
+  const c = canvases.find((k) => k.offsetParent && contentOf(k));
   if (!c) return;
   zoomAt(c, view.s * factor, c.clientWidth / 2, c.clientHeight / 2);
 }
@@ -769,3 +1238,6 @@ window.addEventListener("resize", () => {
 $("original").addEventListener("load", resetView);
 
 startWorker();
+setView(prefs.get("view", "side"));
+// Come back to the step the user was on (Paint 3D loads its 3D code only then).
+if (prefs.get("mode", "vector") === "paint") setMode(true);

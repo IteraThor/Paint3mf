@@ -16,34 +16,36 @@
       <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M4 26 L16 4 L28 26 Z"/></svg>
       <span>Vectorizer</span>
     </div>
-    <nav class="modes" role="tablist" aria-label="Mode">
-      <button id="mode-vector" type="button" role="tab" class="on" aria-selected="true">Vectorize</button>
-      <button id="mode-paint" type="button" role="tab" aria-selected="false">Paint 3D</button>
+    <nav class="modes" role="tablist" aria-label="Step">
+      <button id="mode-vector" type="button" role="tab" class="on" aria-selected="true">
+        <span class="stepnum">1</span> Vectorize
+      </button>
+      <svg class="chev" viewBox="0 0 12 12" aria-hidden="true"><path d="M4 2l4 4-4 4"/></svg>
+      <button id="mode-paint" type="button" role="tab" aria-selected="false">
+        <span class="stepnum">2</span> Paint 3D
+      </button>
     </nav>
-    <p class="tagline">Bitmap to vector, entirely in your browser. Your files never leave this page.</p>
+    <div class="topright">
+      <span class="private" title="The conversion and the 3D painting run in this page. Nothing is uploaded.">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 7V5a4 4 0 0 1 8 0v2M3 7h10v7H3z"/></svg>
+        Runs on your device
+      </span>
+      <button id="helpbtn" type="button" class="btn icon ghost" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
+    </div>
   </header>
 
   <main>
     <section id="drop" class="drop" tabindex="0">
       <input id="file" type="file" accept="image/png,image/jpeg,image/bmp,image/gif,image/webp" hidden>
       <div class="drop-inner">
-        <div class="options">
-          <label for="numcolors">Colors</label>
-          <select id="numcolors" title="Fewer colors turn gradients into flat fills. A transparent background does not count; any other background does.">
-            <option value="0" selected>Auto</option>
-            <option value="1">1</option>
-            <option value="2">2</option>
-            <option value="3">3</option>
-            <option value="4">4</option>
-            <option value="5">5</option>
-            <option value="6">6</option>
-            <option value="8">8</option>
-          </select>
-        </div>
         <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M24 32V10m0 0-9 9m9-9 9 9M10 34v4h28v-4"/></svg>
-        <p><strong>Drop an image here</strong> or <button id="browse" type="button" class="link">choose a file</button></p>
-        <p class="hint">PNG, JPEG, BMP, GIF, WebP</p>
-        <p class="hint">Colors: fewer colors turn gradients into flat fills. A transparent background does not count.</p>
+        <p class="drop-title"><strong>Drop an image here</strong>, paste it with <kbd>Ctrl</kbd>+<kbd>V</kbd>,
+          or <button id="browse" type="button" class="link">choose a file</button></p>
+        <p class="hint">PNG, JPEG, BMP, GIF, WebP. You can change the number of colors after it is converted.</p>
+        <div class="drop-more">
+          <p class="hint">Painting on a 3D print? Drop the image and an STL or STEP file together, or go to
+            <button id="gopaint" type="button" class="link">Paint 3D</button>.</p>
+        </div>
       </div>
     </section>
 
@@ -51,30 +53,33 @@
       <div class="toolbar">
         <div class="file-meta">
           <span id="fname" class="fname"></span>
+          <span id="libbadge" class="badge" hidden title="Edits here update this artwork in the Paint 3D library">In library</span>
           <span id="fdims" class="dim"></span>
         </div>
         <div class="actions">
           <div class="seg" role="group" aria-label="Result view">
-            <button type="button" data-view="side" class="on">Side by side</button>
-            <button type="button" data-view="result">Result</button>
-            <button type="button" data-view="outline">Outlines</button>
+            <button type="button" data-view="side" class="on" title="Side by side (1)">Side by side</button>
+            <button type="button" data-view="result" title="Result only (2)">Result</button>
+            <button type="button" data-view="outline" title="Outlines (3)">Outlines</button>
           </div>
           <div class="seg zoom" role="group" aria-label="Zoom" title="Scroll to zoom, drag to pan. Both views move together.">
-            <button id="zoomout" type="button" aria-label="Zoom out">−</button>
-            <button id="zoomfit" type="button" aria-label="Reset zoom"><span id="zoomlevel">100%</span></button>
-            <button id="zoomin" type="button" aria-label="Zoom in">+</button>
+            <button id="zoomout" type="button" aria-label="Zoom out" title="Zoom out (−)">−</button>
+            <button id="zoomfit" type="button" aria-label="Reset zoom" title="Fit (0)"><span id="zoomlevel">100%</span></button>
+            <button id="zoomin" type="button" aria-label="Zoom in" title="Zoom in (+)">+</button>
           </div>
-          <button id="another" type="button" class="btn ghost">New image</button>
-          <button id="to3d" type="button" class="btn" disabled title="Paint this artwork onto an STL or STEP model">Paint on 3D model</button>
-          <button id="download" type="button" class="btn primary" disabled>Download SVG</button>
-        </div>
-      </div>
-
-      <div id="sizechoice" class="sizechoice" hidden>
-        <p><strong>This image is large</strong> (<span id="megapixels"></span> megapixels). Shrink it to at most 1.6 megapixels, or keep the full size (slower, more detail)?</p>
-        <div class="choice-buttons">
-          <button id="small" type="button" class="btn primary">Shrink (recommended)</button>
-          <button id="large" type="button" class="btn">Keep full size</button>
+          <button id="another" type="button" class="btn ghost" title="Open another image (or drop one anywhere)">New image</button>
+          <div class="split" id="exportsplit">
+            <button id="download" type="button" class="btn" disabled title="Download SVG (Ctrl+S)">Download SVG</button>
+            <button id="exportmore" type="button" class="btn caret" disabled aria-label="More export options" aria-haspopup="menu" aria-expanded="false">
+              <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3"/></svg>
+            </button>
+            <div id="exportmenu" class="menu" role="menu" hidden>
+              <button id="copysvg" type="button" role="menuitem">Copy SVG code</button>
+              <button id="downloadpng" type="button" role="menuitem">Download PNG</button>
+            </div>
+          </div>
+          <button id="to3d" type="button" class="btn primary" disabled title="Add this artwork to the Paint 3D library and place it on the model">
+            <span id="to3dlabel">Add to Paint 3D</span> <span aria-hidden="true">→</span></button>
         </div>
       </div>
 
@@ -97,123 +102,161 @@
         </div>
 
         <aside id="editpanel" class="editpanel" hidden>
-          <div class="panel-head">
-            <h2>Edit</h2>
-            <div class="history">
-              <button id="undo" type="button" class="btn icon" title="Undo (Ctrl+Z)" disabled>
-                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7 5 3 9l4 4M3 9h9a5 5 0 0 1 0 10h-2"/></svg>
+          <div class="psec">
+            <div class="psec-head">
+              <h2>Colors</h2>
+              <span id="autonote" class="dim"></span>
+            </div>
+            <div id="colorchips" class="chips" role="radiogroup" aria-label="Number of colors"
+                 title="Fewer colors turn gradients into flat fills. A transparent background does not count; any other background does.">
+              <button type="button" data-colors="0" class="on">Auto</button>
+              <button type="button" data-colors="1">1</button>
+              <button type="button" data-colors="2">2</button>
+              <button type="button" data-colors="3">3</button>
+              <button type="button" data-colors="4">4</button>
+              <button type="button" data-colors="5">5</button>
+              <button type="button" data-colors="6">6</button>
+              <button type="button" data-colors="8">8</button>
+            </div>
+            <p id="sizenote" class="panel-hint" hidden></p>
+          </div>
+
+          <div class="psec">
+            <div class="psec-head">
+              <h2>Clean up</h2>
+              <div class="history">
+                <button id="undo" type="button" class="btn icon" title="Undo (Ctrl+Z)" aria-label="Undo" disabled>
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7 5 3 9l4 4M3 9h9a5 5 0 0 1 0 10h-2"/></svg>
+                </button>
+                <button id="redo" type="button" class="btn icon" title="Redo (Ctrl+Y)" aria-label="Redo" disabled>
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m13 5 4 4-4 4m4-4H8a5 5 0 0 0 0 10h2"/></svg>
+                </button>
+              </div>
+            </div>
+            <button id="removebgall" type="button" class="btn wide" title="Remove the background color that touches the image edges (B)">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 3h4M13 3h4v4M17 13v4h-4M7 17H3v-4M3 7V3M6 10h8M10 6v8"/></svg>
+              Remove background <kbd>B</kbd>
+            </button>
+            <div class="tools" role="group" aria-label="Edit tool">
+              <button id="toolselect" type="button" class="tool on" data-tool="select" title="Inspect shapes (V)">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3l10 6-4.5 1.2L13 16l-2 1-2.5-5.8L5 14z"/></svg>
+                Select <kbd>V</kbd>
               </button>
-              <button id="redo" type="button" class="btn icon" title="Redo (Ctrl+Y)" disabled>
-                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m13 5 4 4-4 4m4-4H8a5 5 0 0 0 0 10h2"/></svg>
+              <button id="removebg" type="button" class="tool" data-tool="remove"
+                      title="Click shapes to remove them, click again to bring them back (R)">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 15 11 7l2 2-8 8H3zM12 4l4 4M9 17h8"/></svg>
+                Remove <kbd>R</kbd>
               </button>
+              <button id="toolfill" type="button" class="tool" data-tool="fill"
+                      title="Click shapes to fill them with the color around them (F)">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 4h12v12H4zM8 8h4v4H8z"/></svg>
+                Fill <kbd>F</kbd>
+              </button>
+              <button id="toolpaint" type="button" class="tool" data-tool="paint" title="Click shapes to paint them (P)">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M13 3l4 4-7 7-4-4zM6 10l-2 2c-1 1-1 3-2 4 2 0 4 0 5-1l2-2"/></svg>
+                Paint <kbd>P</kbd>
+              </button>
+            </div>
+
+            <div id="paintrow" class="paintrow" hidden>
+              <span>Paint color</span>
+              <label class="swatch big" title="Choose the paint color">
+                <input id="paintcolor" type="color" value="#e8590c">
+              </label>
+              <span id="painthex" class="hex">#e8590c</span>
+              <span class="dim">or click a color below</span>
             </div>
           </div>
 
-          <div class="tools" role="group" aria-label="Edit tool">
-            <button id="toolselect" type="button" class="tool on" data-tool="select" title="Inspect shapes">
-              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3l10 6-4.5 1.2L13 16l-2 1-2.5-5.8L5 14z"/></svg>
-              Select
-            </button>
-            <button id="removebg" type="button" class="tool" data-tool="remove"
-                    title="Click shapes to remove them (make them background)">
-              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 15 11 7l2 2-8 8H3zM12 4l4 4M9 17h8"/></svg>
-              Remove
-            </button>
-            <button id="toolfill" type="button" class="tool" data-tool="fill"
-                    title="Click shapes to fill them with the color around them">
-              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 4h12v12H4zM8 8h4v4H8z"/></svg>
-              Fill
-            </button>
-            <button id="toolpaint" type="button" class="tool" data-tool="paint" title="Click shapes to paint them">
-              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M13 3l4 4-7 7-4-4zM6 10l-2 2c-1 1-1 3-2 4 2 0 4 0 5-1l2-2"/></svg>
-              Paint
-            </button>
+          <div class="psec grow">
+            <div class="psec-head">
+              <h2>Palette <span id="colorcount" class="dim"></span></h2>
+              <button id="merge" type="button" class="btn small" disabled
+                      title="Give all ticked colors the color used by the most shapes among them">Merge</button>
+            </div>
+            <p class="panel-hint">Swatch: change the color everywhere. Eye: hide all shapes of that color.
+              Tick two or more to merge them.</p>
+            <ul id="colorlist" class="colorlist"></ul>
+            <button id="resetedits" type="button" class="btn small ghost" disabled>Reset all edits</button>
           </div>
-
-          <div id="paintrow" class="paintrow" hidden>
-            <span>Paint color</span>
-            <label class="swatch big" title="Choose the paint color">
-              <input id="paintcolor" type="color" value="#e8590c">
-            </label>
-            <span id="painthex" class="hex">#e8590c</span>
-          </div>
-
-          <div class="reconvert options">
-            <label for="numcolors2">Colors</label>
-            <select id="numcolors2" title="Number of colors the image is reduced to before converting">
-              <option value="0">Auto</option>
-              <option value="1">1</option>
-              <option value="2">2</option>
-              <option value="3">3</option>
-              <option value="4">4</option>
-              <option value="5">5</option>
-              <option value="6">6</option>
-              <option value="8">8</option>
-            </select>
-            <button id="reconvert" type="button" class="btn primary small"
-                    title="Convert the image again with this many colors (discards your edits)">Reconvert</button>
-          </div>
-
-          <div class="colors-head">
-            <h3>Colors <span id="colorcount" class="dim"></span></h3>
-            <button id="merge" type="button" class="btn small" disabled
-                    title="Give all ticked colors the color used by the most shapes among them">Merge</button>
-          </div>
-          <p class="panel-hint">Click a swatch to change that color everywhere. Tick colors to merge them.
-            In Paint mode, click a color's name to paint with it.</p>
-          <ul id="colorlist" class="colorlist"></ul>
-
-          <button id="resetedits" type="button" class="btn small ghost" disabled>Reset all edits</button>
         </aside>
       </div>
     </section>
+
     <section id="studio" class="studio" hidden>
       <aside class="studio-panel">
-        <div class="block">
-          <h2>Model</h2>
-          <input id="modelfile" type="file" accept=".stl,.step,.stp" hidden>
-          <button id="openmodel" type="button" class="btn">Open STL or STEP…</button>
-          <p id="modelinfo" class="dim"></p>
-        </div>
-  
-        <div class="block">
-          <h2>Artwork <span id="artname" class="dim"></span></h2>
-          <input id="svgfile" type="file" accept=".svg,image/svg+xml" hidden>
-          <div class="row">
-            <button id="usevector" type="button" class="btn small" disabled>Use vectorized image</button>
-            <button id="opensvg" type="button" class="btn small ghost">Open SVG…</button>
+        <div class="studio-scroll">
+          <div class="block" id="step-model">
+            <h2><span class="stepnum">1</span> Model <span id="modelname" class="dim"></span></h2>
+            <input id="modelfile" type="file" accept=".stl,.step,.stp" hidden>
+            <div class="row">
+              <button id="openmodel" type="button" class="btn small">Open STL or STEP…</button>
+            </div>
+            <p id="modelinfo" class="dim"></p>
           </div>
-          <div id="artthumb" class="artthumb checker"></div>
-          <ul id="artcolors" class="artcolors"></ul>
-        </div>
-  
-        <div class="block">
-          <h2>Placement</h2>
-          <p class="panel-hint">Click the model to place the artwork, drag it to move. Drag elsewhere to orbit,
-            right-drag to pan, scroll to zoom.</p>
-          <label class="slider"><span>Width</span><input id="dsize" type="range" min="1" max="300" step="0.5">
-            <input id="dsizen" type="number" min="0.5" step="0.5"><span class="unit">mm</span></label>
-          <label class="slider"><span>Rotation</span><input id="drot" type="range" min="-180" max="180" step="1">
-            <input id="drotn" type="number" min="-180" max="180" step="1"><span class="unit">°</span></label>
-          <label class="slider" title="How far in front of and behind the artwork the surface still gets painted">
-            <span>Depth</span><input id="ddepth" type="range" min="0.5" max="100" step="0.5">
-            <input id="ddepthn" type="number" min="0.1" step="0.5"><span class="unit">mm</span></label>
-          <label class="slider" title="Surfaces turned further away from the artwork than this are not painted">
-            <span>Wrap</span><input id="dmax" type="range" min="5" max="89" step="1">
-            <input id="dmaxn" type="number" min="1" max="89" step="1"><span class="unit">°</span></label>
-          <label class="check"><input id="dmirror" type="checkbox"> Mirror</label>
-          <div class="row">
-            <button id="faceview" type="button" class="btn small" disabled title="Project straight along the current view">Face the camera</button>
-            <button id="applypaint" type="button" class="btn primary small" disabled>Apply paint</button>
+
+          <div class="block" id="step-lib">
+            <h2><span class="stepnum">2</span> Library <span id="libcount" class="dim"></span></h2>
+            <input id="libfile" type="file" multiple
+                   accept="image/png,image/jpeg,image/bmp,image/gif,image/webp,.svg,image/svg+xml" hidden>
+            <div id="libgrid" class="libgrid">
+              <button id="libadd" type="button" class="tile add" title="Add images (vectorized for you) or SVG files">
+                <span class="plus" aria-hidden="true">+</span><span>Add images or SVGs</span>
+              </button>
+            </div>
+            <p id="libhint" class="panel-hint">Drag artwork onto the model, or double-click it. Saved in this browser.</p>
+            <div id="libdetail" class="libdetail" hidden>
+              <div class="libdetail-head">
+                <strong id="libname" class="ellipsis"></strong>
+                <span id="libuses" class="dim"></span>
+              </div>
+              <ul id="artcolors" class="artcolors"></ul>
+              <div class="row">
+                <button id="libplace" type="button" class="btn small primary" title="Place it where you look at the model">Place</button>
+                <button id="libedit" type="button" class="btn small" title="Clean it up or change its colors in Vectorize">Edit in Vectorize</button>
+                <button id="libdelete" type="button" class="btn small ghost danger" title="Delete from the library">Delete</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="block" id="step-place">
+            <h2><span class="stepnum">3</span> On the model <span id="placecount" class="dim"></span></h2>
+            <ul id="layers" class="layers"></ul>
+            <p id="layershint" class="panel-hint">Nothing placed yet.</p>
+            <div id="placectl" class="placectl" hidden>
+              <div class="libdetail-head">
+                <strong id="selname" class="ellipsis"></strong>
+                <span id="artsize" class="dim"></span>
+              </div>
+              <label class="slider" title="Shift + scroll over the model, or [ and ]"><span>Width</span><input id="dsize" type="range" min="1" max="300" step="0.5">
+                <input id="dsizen" type="number" min="0.5" step="0.5"><span class="unit">mm</span></label>
+              <label class="slider" title="Alt + scroll over the model, or Q and E"><span>Rotation</span><input id="drot" type="range" min="-180" max="180" step="1">
+                <input id="drotn" type="number" min="-180" max="180" step="1"><span class="unit">°</span></label>
+              <div class="row">
+                <label class="check" title="M"><input id="dmirror" type="checkbox"> Mirror</label>
+                <button id="faceview" type="button" class="btn small ghost" title="Project straight along the current view (C)">Face camera</button>
+                <button id="dupe" type="button" class="btn small ghost" title="Duplicate (Ctrl+D)">Duplicate</button>
+              </div>
+              <details class="advanced">
+                <summary>Advanced</summary>
+                <label class="slider" title="How far in front of and behind the artwork the surface still gets painted">
+                  <span>Depth</span><input id="ddepth" type="range" min="0.5" max="100" step="0.5">
+                  <input id="ddepthn" type="number" min="0.1" step="0.5"><span class="unit">mm</span></label>
+                <label class="slider" title="Surfaces turned further away from the artwork than this are not painted">
+                  <span>Wrap</span><input id="dmax" type="range" min="5" max="89" step="1">
+                  <input id="dmaxn" type="number" min="1" max="89" step="1"><span class="unit">°</span></label>
+              </details>
+            </div>
+          </div>
+
+          <div class="block" id="step-fil">
+            <h2><span class="stepnum">4</span> Filaments <span id="filcount" class="dim"></span></h2>
+            <ul id="filaments" class="filaments"></ul>
+            <p id="amsnote" class="panel-hint" hidden></p>
           </div>
         </div>
-  
-        <div class="block">
-          <h2>Filaments</h2>
-          <ul id="filaments" class="filaments"></ul>
-        </div>
-  
-        <div class="block">
+
+        <div class="panel-foot">
           <label class="slicer">
             <span>Export for</span>
             <select id="slicer" title="Bambu Studio and OrcaSlicer get a project with one filament per color (Bambu Lab P1S settings, change the printer in the slicer if needed)">
@@ -221,31 +264,90 @@
               <option value="plain">PrusaSlicer / other</option>
             </select>
           </label>
-        </div>
-
-        <div class="row panel-foot">
-          <button id="undo3d" type="button" class="btn small" disabled title="Undo the last paint (Ctrl+Z)">Undo paint</button>
-          <button id="export3mf" type="button" class="btn primary" disabled>Export 3MF</button>
+          <div class="row">
+            <div class="history">
+              <button id="undo3d" type="button" class="btn icon" disabled title="Undo (Ctrl+Z)" aria-label="Undo">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7 5 3 9l4 4M3 9h9a5 5 0 0 1 0 10h-2"/></svg>
+              </button>
+              <button id="redo3d" type="button" class="btn icon" disabled title="Redo (Ctrl+Y)" aria-label="Redo">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m13 5 4 4-4 4m4-4H8a5 5 0 0 0 0 10h2"/></svg>
+              </button>
+            </div>
+            <button id="export3mf" type="button" class="btn primary grow" disabled title="Export 3MF (Ctrl+S)">Export 3MF</button>
+          </div>
         </div>
       </aside>
-  
+
       <div class="studio-main">
         <div id="viewport" class="viewport">
-          <div id="viewdrop" class="viewdrop">
+          <button id="viewdrop" type="button" class="viewdrop">
             <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M24 6 40 15v18L24 42 8 33V15zM8 15l16 9 16-9M24 24v18"/></svg>
-            <p><strong>Drop an STL or STEP file here</strong></p>
-            <p class="hint">An SVG dropped here becomes the artwork.</p>
-          </div>
+            <span class="vd-title"><strong>Drop an STL or STEP file here</strong> or click to open one</span>
+            <span class="hint">Images and SVGs dropped anywhere go into the library.</span>
+          </button>
           <div id="busy" class="busy" hidden><span class="spinner"></span><span id="busytext"></span></div>
+          <p id="studiostatus" class="studiostatus" role="status" aria-live="polite"></p>
+          <div class="viewkeys" aria-hidden="true">
+            <span><b>Drag</b> orbit</span><span><b>Right-drag</b> pan</span><span><b>Scroll</b> zoom</span>
+            <span><b>Shift+scroll</b> art size</span><span><b>Alt+scroll</b> rotate art</span>
+          </div>
         </div>
-        <p id="studiostatus" class="studiostatus"></p>
       </div>
     </section>
   </main>
 
-  <footer class="foot">
-    Bitmap to vector conversion, entirely in your browser.
-  </footer>
+  <div id="dropzone" class="dropzone" hidden>
+    <div class="dropzone-inner">
+      <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M24 32V10m0 0-9 9m9-9 9 9M10 34v4h28v-4"/></svg>
+      <p><strong>Drop to open</strong></p>
+      <p class="hint">Images are vectorized. STL and STEP models and SVG artwork open in Paint 3D.</p>
+    </div>
+  </div>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+
+  <dialog id="help" class="help">
+    <div class="help-head">
+      <h2>Keyboard shortcuts</h2>
+      <button id="helpclose" type="button" class="btn icon ghost" aria-label="Close">×</button>
+    </div>
+    <div class="help-cols">
+      <section>
+        <h3>Anywhere</h3>
+        <dl>
+          <dt><kbd>Ctrl</kbd>+<kbd>V</kbd></dt><dd>Paste an image to vectorize</dd>
+          <dt><kbd>Ctrl</kbd>+<kbd>O</kbd></dt><dd>Open a file</dd>
+          <dt><kbd>Ctrl</kbd>+<kbd>S</kbd></dt><dd>Download SVG / export 3MF</dd>
+          <dt><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Y</kbd></dt><dd>Undo / redo</dd>
+          <dt><kbd>?</kbd></dt><dd>This list</dd>
+        </dl>
+      </section>
+      <section>
+        <h3>Vectorize</h3>
+        <dl>
+          <dt><kbd>V</kbd> <kbd>R</kbd> <kbd>F</kbd> <kbd>P</kbd></dt><dd>Select, Remove, Fill, Paint</dd>
+          <dt><kbd>B</kbd></dt><dd>Remove background</dd>
+          <dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></dt><dd>Side by side, result, outlines</dd>
+          <dt><kbd>+</kbd> <kbd>−</kbd> <kbd>0</kbd></dt><dd>Zoom in, out, fit</dd>
+          <dt><kbd>Esc</kbd></dt><dd>Back to Select</dd>
+        </dl>
+      </section>
+      <section>
+        <h3>Paint 3D</h3>
+        <dl>
+          <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>Smaller / larger artwork (<kbd>Shift</kbd>: fine)</dd>
+          <dt><kbd>Q</kbd> <kbd>E</kbd></dt><dd>Rotate 15° (<kbd>Shift</kbd>: 1°)</dd>
+          <dt><kbd>M</kbd></dt><dd>Mirror</dd>
+          <dt><kbd>C</kbd></dt><dd>Face the camera</dd>
+          <dt><kbd>Ctrl</kbd>+<kbd>D</kbd></dt><dd>Duplicate</dd>
+          <dt><kbd>Del</kbd></dt><dd>Remove from the model</dd>
+          <dt><kbd>Tab</kbd></dt><dd>Select the next one</dd>
+          <dt><kbd>Esc</kbd></dt><dd>Select none</dd>
+          <dt><kbd>Home</kbd></dt><dd>Fit the model in view</dd>
+        </dl>
+      </section>
+    </div>
+  </dialog>
 
   <div id="mobile-block" class="mobile-block" hidden>
     <div>

@@ -4,7 +4,9 @@
 //               {id, kind: "export", flags: Uint8Array, colors: Uint32Array}
 //                                         re-export the last result: flags[region] = 1 removes the
 //                                         shape, colors[region] = 0x01RRGGBB recolours it (0 = keep)
-// Messages out: {id, type: "progress", stage, fraction} | {id, type: "done", svg, info, width, height}
+// Messages out: {id, type: "progress", stage, fraction}
+//               | {id, type: "done", svg, info, width, height, colors} (colors: the color count the
+//                                         image was reduced to, 0 = not reduced)
 //               | {id, type: "exported", svg} | {id, type: "error", message}
 import createEngine from "./engine/engine.mjs";
 
@@ -241,18 +243,45 @@ function autoColorCount(bgra) {
   const cells = [];
   for (let c = 0; c < 32768; c++) {
     const w = hist[4 * c];
-    if (w) cells.push({ w, lab: rgbToLab(hist[4 * c + 3] / w, hist[4 * c + 2] / w, hist[4 * c + 1] / w) });
+    if (!w) continue;
+    const rgb = [hist[4 * c + 3] / w, hist[4 * c + 2] / w, hist[4 * c + 1] / w];
+    cells.push({ w, rgb, lab: rgbToLab(...rgb) });
   }
   cells.sort((a, b) => b.w - a.w);
   const centers = [];
   for (const cell of cells) {
     const near = centers.find((c) => dist2(cell.lab, c.lab) < AUTO_JOIN * AUTO_JOIN);
     if (near) near.w += cell.w;
-    else centers.push({ lab: cell.lab, w: cell.w });
+    else centers.push({ lab: cell.lab, rgb: cell.rgb, w: cell.w });
   }
   const major = centers.filter((c) => c.w >= 0.015 * total);
   const covered = major.reduce((sum, c) => sum + c.w, 0);
-  return major.length > 0 && major.length <= AUTO_MAX_COLORS && covered >= 0.9 * total ? major.length : 0;
+  if (!(major.length > 0 && major.length <= AUTO_MAX_COLORS && covered >= 0.9 * total)) return 0;
+  // A logo's small details (an accent dot, a thin stripe) can hold under 1.5% of the pixels and
+  // would otherwise be painted over with a neighbouring color. They count when they are clearly
+  // their own color: far from every color already counted, and not an anti-aliasing blend of two
+  // of them.
+  const DISTINCT = 2 * AUTO_JOIN;
+  const kept = [...major];
+  for (const c of centers) {
+    if (kept.length >= AUTO_MAX_COLORS) break;
+    if (c.w >= 0.015 * total || c.w < 0.002 * total) continue;
+    if (kept.some((k) => dist2(c.lab, k.lab) < DISTINCT * DISTINCT)) continue;
+    if (isBlend(c, major)) continue;
+    kept.push(c);
+  }
+  return kept.length;
+}
+
+// True when color c lies (within AUTO_JOIN) on the mix of two of the given colors.
+function isBlend(c, colors) {
+  for (let i = 0; i < colors.length; i++)
+    for (let j = i + 1; j < colors.length; j++) {
+      const t = mixFactor(c.rgb, colors[i].rgb, colors[j].rgb);
+      if (t <= 0 || t >= 1) continue;
+      if (dist2(c.lab, rgbToLab(...mix(colors[i].rgb, colors[j].rgb, t))) < AUTO_JOIN * AUTO_JOIN) return true;
+    }
+  return false;
 }
 
 // The engine averages the pixels inside each shape, which drifts a shape's color by a step or two
@@ -348,7 +377,7 @@ self.onmessage = async (event) => {
     if (palette && palette.length) svg = snapSvg(svg, info, palette);
     M._isvg_free(px);
     M._isvg_free(extPtr);
-    self.postMessage({ id, type: "done", svg, info, width, height });
+    self.postMessage({ id, type: "done", svg, info, width, height, colors: palette ? palette.length : 0 });
   } catch (err) {
     self.postMessage({ id, type: "error", message: String(err && err.message ? err.message : err) });
   }

@@ -1,40 +1,55 @@
-// Paint 3D: place vectorized artwork on an STL / STEP model and export a multi-color 3MF.
+// Paint 3D: place artwork from a library on an STL / STEP model and export a multi-color 3MF.
 //
-// The model is one indexed mesh {pos, tri, fil} with a filament number per triangle. The artwork
-// is previewed live by the shader (projected onto the surface the same way the bake projects it);
-// "Apply paint" bakes it: the geometry worker cuts the triangles along the artwork outlines and
-// gives each piece its filament.
+// The model stays unpainted while you work. Each placement (a library artwork, where it sits on
+// the model, its size and turn) is drawn over the model by an overlay of its own, projected the
+// same way the bake projects it, so it can be moved, resized, hidden or removed at any time.
+// Export bakes the visible placements in order (later ones paint over earlier ones): the geometry
+// worker cuts the triangles along the artwork outlines and gives each piece its filament.
+//
+// Filaments follow the artwork: each artwork color goes to a target (its own color, another
+// filament's color, the model's base filament, or not painted), and the filaments are the base
+// color plus every distinct target color of the visible placements.
 
 import * as THREE from "three";
 import { OrbitControls } from "../vendor/three/addons/OrbitControls.js";
 import { STLLoader } from "../vendor/three/addons/STLLoader.js";
 import { parseArt, drawArt } from "./art.js";
 import { build3mf } from "./export3mf.js";
+import * as store from "./library-store.js";
+import { toast, typing, prefs } from "../ui.js";
 
 const $ = (id) => document.getElementById(id);
 const MAX_FILAMENTS = 16;
-const BASE_COLOR = "#d6d3cc";
+const AMS_SLOTS = 4;
+const TEX_SIZE = 2048;
+const THUMB_SIZE = 160;
 
 // --- State ---------------------------------------------------------------------------------
 
-let mesh = null;  // {pos: Float64Array, tri: Uint32Array, fil: Uint8Array}
-let history = [];
+let mesh = null;  // {pos: Float64Array, tri: Uint32Array, fil: Uint8Array}, unpainted
 let modelName = "model";
-let art = null;  // parseArt() result, colors[].fil = filament (0 = skip)
-const filaments = [BASE_COLOR];  // filament n is filaments[n - 1]
-const decal = {
-  placed: false,
-  C: new THREE.Vector3(),
-  N: new THREE.Vector3(0, 0, 1),
-  U0: new THREE.Vector3(1, 0, 0),
-  V0: new THREE.Vector3(0, 1, 0),
-  angle: 0,
-  size: 40,
-  depth: 10,
-  maxAngle: 75,
-  mirror: false,
-};
-let svgSource = null;  // () => Promise<{svg, name} | null>, set by the vectorizer
+let baseColor = prefs.get("baseColor", "#d6d3cc");
+// Library items: {id, name, svg, created, art (parseArt), map: {hex: 0 | "base" | "#rrggbb"} (only
+// colors not painted in their own color), source (to edit it again in Vectorize, or null), rev
+// (vectorizer revision it came from), version (bumped on every change), thumbUrl, texture}.
+const library = [];
+let selectedItemId = null;
+let pendingPlace = null;  // an item to place as soon as a model is open
+let pendingTiles = 0;  // images still being vectorized for the library
+// Placements: {id, itemId, C, N, U0, V0 (Vector3), angle, size, depth, maxAngle, mirror, hidden,
+// overlay (Mesh)}, in paint order.
+let placements = [];
+let selectedId = null;
+let placementSeq = 0;
+let undoStack = [];
+let redoStack = [];
+// Set by the vectorizer (app.js), see connect().
+let vector = { getSvg: async () => null, revision: () => 0, linkedId: () => null, link: () => {}, edit: () => {} };
+
+const byId = (id) => library.find((i) => i.id === id);
+const selected = () => placements.find((p) => p.id === selectedId) || null;
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`);
+const displayName = (name) => name.replace(/\.[^.]+$/, "") || "artwork";
 
 // --- Geometry worker -------------------------------------------------------------------------
 
@@ -82,77 +97,67 @@ grid.material.transparent = true;
 grid.material.opacity = 0.45;
 scene.add(grid);
 
-const palette = Array.from({ length: MAX_FILAMENTS }, () => new THREE.Color());
-const placeholder = new THREE.DataTexture(new Uint8Array(4), 1, 1);
-placeholder.needsUpdate = true;
-const uniforms = {
-  uPalette: { value: palette },
-  uCam: { value: camera.position },
-  uDecalOn: { value: false },
-  uC: { value: decal.C },
-  uU: { value: new THREE.Vector3() },
-  uV: { value: new THREE.Vector3() },
-  uN: { value: decal.N },
-  uK: { value: 1 },
-  uVB: { value: new THREE.Vector4(0, 0, 1, 1) },
-  uDepth: { value: 1 },
-  uCosMin: { value: 0 },
-  uTex: { value: placeholder },
-};
-const material = new THREE.ShaderMaterial({
-  uniforms,
-  vertexShader: /* glsl */ `
-    attribute vec3 aFaceN;
-    attribute float aFil;
-    varying vec3 vPos;
-    varying vec3 vN;
-    varying float vFil;
-    void main() {
-      vPos = position;
-      vN = aFaceN;
-      vFil = aFil;
-      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-    }`,
+const VERTEX = /* glsl */ `
+  attribute vec3 aFaceN;
+  varying vec3 vPos;
+  varying vec3 vN;
+  void main() {
+    vPos = position;
+    vN = aFaceN;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }`;
+const LIGHT = /* glsl */ `
+  float shade(vec3 n, vec3 p) { return 0.38 + 0.62 * abs(dot(n, normalize(uCam - p))); }`;
+
+const baseMaterial = new THREE.ShaderMaterial({
+  uniforms: { uBase: { value: new THREE.Color(baseColor) }, uCam: { value: camera.position } },
+  vertexShader: VERTEX,
   fragmentShader: /* glsl */ `
-    uniform vec3 uPalette[${MAX_FILAMENTS}];
+    uniform vec3 uBase;
     uniform vec3 uCam;
-    uniform bool uDecalOn;
-    uniform vec3 uC, uU, uV, uN;
-    uniform float uK, uDepth, uCosMin;
-    uniform vec4 uVB;
-    uniform sampler2D uTex;
     varying vec3 vPos;
     varying vec3 vN;
-    varying float vFil;
+    ${LIGHT}
     void main() {
-      vec3 n = normalize(vN);
-      vec3 base = uPalette[int(vFil + 0.5) - 1];
-      if (uDecalOn) {
-        // Same projection as the bake (geometry-worker.js).
-        vec3 d = vPos - uC;
-        if (dot(n, uN) >= uCosMin && abs(dot(d, uN)) <= uDepth) {
-          float x = uVB.z * 0.5 + dot(d, uU) * uK;
-          float y = uVB.w * 0.5 - dot(d, uV) * uK;
-          vec2 uv = vec2(x / uVB.z, 1.0 - y / uVB.w);
-          if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
-            vec4 t = texture2D(uTex, uv);
-            base = mix(base, t.rgb, t.a);
-          }
-        }
-      }
-      vec3 view = normalize(uCam - vPos);
-      float light = 0.38 + 0.62 * abs(dot(n, view));
-      gl_FragColor = vec4(base * light, 1.0);
+      gl_FragColor = vec4(uBase * shade(normalize(vN), vPos), 1.0);
       #include <colorspace_fragment>
     }`,
 });
-const model = new THREE.Mesh(new THREE.BufferGeometry(), material);
+
+// One per placement: the artwork where it lands on the surface, nothing elsewhere. Same
+// projection as the bake (geometry-worker.js).
+const OVERLAY = /* glsl */ `
+  uniform vec3 uCam, uC, uU, uV, uN;
+  uniform float uK, uDepth, uCosMin;
+  uniform vec4 uVB;
+  uniform sampler2D uTex;
+  varying vec3 vPos;
+  varying vec3 vN;
+  ${LIGHT}
+  void main() {
+    vec3 n = normalize(vN);
+    vec3 d = vPos - uC;
+    if (dot(n, uN) < uCosMin || abs(dot(d, uN)) > uDepth) discard;
+    float x = uVB.z * 0.5 + dot(d, uU) * uK;
+    float y = uVB.w * 0.5 - dot(d, uV) * uK;
+    vec2 uv = vec2(x / uVB.z, 1.0 - y / uVB.w);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) discard;
+    vec4 t = texture2D(uTex, uv);
+    if (t.a < 0.004) discard;
+    gl_FragColor = vec4(t.rgb * shade(n, vPos), t.a);
+    #include <colorspace_fragment>
+  }`;
+
+const model = new THREE.Mesh(new THREE.BufferGeometry(), baseMaterial);
 model.visible = false;
 scene.add(model);
 
+const placeholder = new THREE.DataTexture(new Uint8Array(4), 1, 1);
+placeholder.needsUpdate = true;
+
 const frameMat = new THREE.LineBasicMaterial({ color: 0xe8590c, depthTest: false, transparent: true, opacity: 0.9 });
 const frame = new THREE.LineLoop(new THREE.BufferGeometry(), frameMat);
-frame.renderOrder = 10;
+frame.renderOrder = 1000;
 frame.visible = false;
 scene.add(frame);
 
@@ -175,16 +180,11 @@ new ResizeObserver(() => {
   requestRender();
 }).observe(viewport);
 
-function updatePalette() {
-  filaments.forEach((hex, i) => palette[i].set(hex));
-  requestRender();
-}
-
-// Non-indexed render geometry: flat face normals and a filament per vertex.
+// Non-indexed render geometry with flat face normals.
 function buildGeometry() {
-  const { pos, tri, fil } = mesh;
+  const { pos, tri } = mesh;
   const nt = tri.length / 3;
-  const P = new Float32Array(nt * 9), N = new Float32Array(nt * 9), F = new Float32Array(nt * 3);
+  const P = new Float32Array(nt * 9), N = new Float32Array(nt * 9);
   for (let t = 0; t < nt; t++) {
     const a = 3 * tri[3 * t], b = 3 * tri[3 * t + 1], c = 3 * tri[3 * t + 2];
     const ux = pos[b] - pos[a], uy = pos[b + 1] - pos[a + 1], uz = pos[b + 2] - pos[a + 2];
@@ -202,22 +202,22 @@ function buildGeometry() {
       N[o] = nx;
       N[o + 1] = ny;
       N[o + 2] = nz;
-      F[3 * t + k] = fil[t];
     }
   }
   const g = new THREE.BufferGeometry();
   g.setAttribute("position", new THREE.BufferAttribute(P, 3));
   g.setAttribute("aFaceN", new THREE.BufferAttribute(N, 3));
-  g.setAttribute("aFil", new THREE.BufferAttribute(F, 1));
   g.computeBoundingBox();
   g.computeBoundingSphere();
   model.geometry.dispose();
   model.geometry = g;
   model.visible = true;
+  for (const p of placements) p.overlay.geometry = g;
   requestRender();
 }
 
 function fitCamera() {
+  if (!mesh) return;
   const box = model.geometry.boundingBox;
   const size = box.getSize(new THREE.Vector3());
   const center = box.getCenter(new THREE.Vector3());
@@ -239,10 +239,24 @@ function busy(text) {
   $("busy").hidden = !text;
   $("busytext").textContent = text || "";
 }
-function status(text, error = false) {
+
+// A message stays for a while; otherwise the status line shows what to do next.
+let sayUntil = 0;
+function say(text, error = false) {
   const el = $("studiostatus");
   el.textContent = text;
   el.classList.toggle("error", error);
+  sayUntil = performance.now() + (error ? 8000 : 5000);
+}
+function showHint() {
+  if (performance.now() < sayUntil) return;
+  const el = $("studiostatus");
+  el.classList.remove("error");
+  el.textContent = !mesh ? ""
+    : !library.length && !pendingTiles ? "Add artwork to the library (step 2). Images are vectorized for you."
+    : !placements.length ? "Drag artwork from the library onto the model, or double-click it."
+    : selected() ? "Drag to move it. Shift+scroll: size, Alt+scroll: turn, Del: remove."
+    : "Click artwork on the model to change it. Export when it looks right.";
 }
 
 // --- Model loading ---------------------------------------------------------------------------
@@ -281,10 +295,10 @@ async function readStep(buffer) {
 async function loadModel(file) {
   const ext = (file.name.match(/\.([^.]+)$/) || [])[1]?.toLowerCase();
   if (!["stl", "step", "stp"].includes(ext)) {
-    status("Please choose an STL or STEP (.step, .stp) file.", true);
+    toast("Please choose an STL or STEP (.step, .stp) file.", { error: true });
     return;
   }
-  if (mesh && history.length && !confirm("Load a new model? The paint on the current one is discarded.")) return;
+  if (placements.length && !confirm(`Open another model? The ${placements.length} artwork placement${placements.length === 1 ? " is" : "s are"} removed (the library stays).`)) return;
   try {
     busy(ext === "stl" ? "Reading STL…" : "Reading STEP (the first time loads a 7 MB reader)…");
     const buffer = await file.arrayBuffer();
@@ -304,197 +318,470 @@ async function loadModel(file) {
     const shift = [-(min[0] + max[0]) / 2, -(min[1] + max[1]) / 2, -min[2]];
     for (let i = 0; i < pos.length; i++) pos[i] += shift[i % 3];
     mesh = { pos, tri, fil: new Uint8Array(tri.length / 3).fill(1) };
-    history = [];
     modelName = file.name.replace(/\.[^.]+$/, "") || "model";
-    decal.placed = false;
+    for (const p of placements) disposePlacement(p);
+    placements = [];
+    selectedId = null;
+    undoStack = [];
+    redoStack = [];
     const dims = [0, 1, 2].map((k) => (max[k] - min[k]).toFixed(1)).join(" × ");
-    $("modelinfo").textContent = `${file.name} · ${(tri.length / 3).toLocaleString()} triangles · ${dims} mm`;
+    $("modelname").textContent = file.name;
+    $("modelname").title = file.name;
+    $("modelinfo").textContent = `${(tri.length / 3).toLocaleString()} triangles · ${dims} mm`;
+    $("openmodel").textContent = "Replace model…";
     $("viewdrop").hidden = true;
     buildGeometry();
     fitCamera();
-    if (art) decal.size = defaultSize();
-    syncControls();
-    status(art ? "Click the model to place the artwork." : "Now choose the artwork to paint.");
+    syncSliderRanges();
+    refresh();
+    const waiting = pendingPlace && byId(pendingPlace);
+    pendingPlace = null;
+    if (waiting) placeItem(waiting);
   } catch (err) {
     console.error(err);
-    status(`Could not load the model: ${err.message}`, true);
+    say(`Could not load the model: ${err.message}`, true);
   } finally {
     busy(null);
     updateButtons();
   }
 }
 
-// --- Artwork -------------------------------------------------------------------------------
+// --- Library -------------------------------------------------------------------------------
 
-function nearestFilament(hex) {
-  const c = new THREE.Color(hex);
-  let best = 1, bestD = Infinity;
-  filaments.forEach((h, i) => {
-    const d = new THREE.Color(h);
-    const dist = (d.r - c.r) ** 2 + (d.g - c.g) ** 2 + (d.b - c.b) ** 2;
-    if (dist < bestD) (bestD = dist), (best = i + 1);
-  });
-  return best;
+const target = (item, hex) => item.map[hex] ?? hex;
+const colorOf = (item) => (hex) => {
+  const t = target(item, hex);
+  return t === 0 ? null : t === "base" ? baseColor : t;
+};
+
+function drawThumb(item) {
+  item.thumbUrl = drawArt(item.art, colorOf(item), THUMB_SIZE).toDataURL();
 }
 
-function defaultSize() {
-  if (!mesh) return 40;
-  const s = model.geometry.boundingBox.getSize(new THREE.Vector3());
-  return Math.max(5, Math.round(Math.min(Math.max(s.x, s.y, s.z) * 0.4, 120)));
+// The big texture an overlay samples; only items on the model have one.
+function ensureTexture(item) {
+  if (item.texture) return item.texture;
+  const tex = new THREE.CanvasTexture(drawArt(item.art, colorOf(item), TEX_SIZE));
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  item.texture = tex;
+  return tex;
+}
+function redrawItem(item) {
+  drawThumb(item);
+  if (item.texture) {
+    item.texture.dispose();
+    item.texture = null;
+  }
+  if (placements.some((p) => p.itemId === item.id)) {
+    ensureTexture(item);
+    for (const p of placements) if (p.itemId === item.id) updateOverlay(p);
+  }
+  requestRender();
+}
+function dropUnusedTextures() {
+  for (const item of library)
+    if (item.texture && !placements.some((p) => p.itemId === item.id)) {
+      item.texture.dispose();
+      item.texture = null;
+    }
 }
 
-function setArt(svgText, name) {
+function persist(item) {
+  store.save({ id: item.id, name: item.name, svg: item.svg, created: item.created, map: item.map, source: item.source });
+}
+
+// Adds an artwork to the library. place: also put it on the model (at the client point `at` when
+// that is on the model, else where the view looks; or as soon as a model is open). link: the
+// vectorizer keeps editing it (edits there update it).
+export function addArtwork({ name, svg, source = null, rev = 0 }, { place = false, at = null, link = false } = {}) {
+  let art;
   try {
-    art = parseArt(svgText, name);
+    art = parseArt(svg, name);
   } catch (err) {
-    status(`Could not use this SVG: ${err.message}`, true);
-    return;
+    toast(`Could not use ${name}: ${err.message}`, { error: true });
+    return null;
   }
-  // Each color gets the filament of the same color, a new filament, or (beyond 16) the closest.
-  for (const c of art.colors) {
-    const same = filaments.indexOf(c.hex);
-    if (same >= 0) c.fil = same + 1;
-    else if (filaments.length < MAX_FILAMENTS) {
-      filaments.push(c.hex);
-      c.fil = filaments.length;
-    } else c.fil = nearestFilament(c.hex);
+  const item = { id: uid(), name: displayName(name), svg, created: Date.now(), art, map: {}, source, rev, version: 1, thumbUrl: "", texture: null };
+  drawThumb(item);
+  library.push(item);
+  persist(item);
+  if (link) vector.link(item.id);
+  selectedItemId = item.id;
+  refresh();
+  if (place) {
+    if (mesh) placeItem(item, { at });
+    else pendingPlace = item.id;
   }
-  decal.size = defaultSize();
-  decal.depth = Math.max(2, Math.round(decal.size * 0.25));
-  decal.placed = false;
-  $("artname").textContent = name;
-  updatePalette();
-  renderArtwork();
-  renderFilaments();
-  syncControls();
-  updateButtons();
-  status(mesh ? "Click the model to place the artwork." : "Now open the model to paint.");
+  return item;
 }
 
-let artTexture = null;
-function renderArtwork() {
-  const list = $("artcolors");
-  const thumb = $("artthumb");
-  if (!art) {
-    list.replaceChildren();
-    thumb.replaceChildren();
+// The vectorizer's result changed: the item takes the new artwork, keeping its color choices.
+function updateItem(item, got) {
+  let art;
+  try {
+    art = parseArt(got.svg, got.name);
+  } catch (err) {
+    toast(`Could not update ${item.name}: ${err.message}`, { error: true });
     return;
   }
-  const hexOf = (f) => filaments[f - 1];
-  const canvas = drawArt(art, hexOf, 2048);
-  if (artTexture) artTexture.dispose();
-  artTexture = new THREE.CanvasTexture(canvas);
-  artTexture.colorSpace = THREE.SRGBColorSpace;
-  artTexture.anisotropy = 4;
-  uniforms.uTex.value = artTexture;
-  const small = drawArt(art, hexOf, 320);
-  small.className = "artcanvas";
-  thumb.replaceChildren(small);
+  const map = {};
+  for (const c of art.colors) if (item.map[c.hex] !== undefined) map[c.hex] = item.map[c.hex];
+  Object.assign(item, { svg: got.svg, art, map, rev: got.rev, source: got.source ?? item.source, version: item.version + 1 });
+  redrawItem(item);
+  persist(item);
+  refresh();
+}
 
-  list.replaceChildren(
-    ...art.colors.map((c) => {
+function deleteItem(item) {
+  const uses = placements.filter((p) => p.itemId === item.id).length;
+  if (uses && !confirm(`Delete "${item.name}" from the library? It is also taken off the model (${uses}×).`)) return;
+  for (const p of placements.filter((q) => q.itemId === item.id)) disposePlacement(p);
+  placements = placements.filter((p) => p.itemId !== item.id);
+  // Undo must not bring back placements of an artwork that is gone.
+  const keep = (snap) => snap.filter((s) => s.itemId !== item.id);
+  undoStack = undoStack.map(keep);
+  redoStack = redoStack.map(keep);
+  if (!placements.some((p) => p.id === selectedId)) selectedId = null;
+  library.splice(library.indexOf(item), 1);
+  item.texture?.dispose();
+  store.remove(item.id);
+  if (vector.linkedId() === item.id) vector.link(null);
+  if (selectedItemId === item.id) selectedItemId = null;
+  if (pendingPlace === item.id) pendingPlace = null;
+  refresh();
+}
+
+function selectItem(id) {
+  selectedItemId = id;
+  renderLibrary();
+}
+
+// Placeholder tiles while images are being vectorized for the library; text: the first one's.
+let pendingText = "";
+export function setPending(n, text = "Vectorizing…") {
+  if (n === pendingTiles && text !== pendingText) {
+    pendingText = text;
+    const first = $("libgrid").querySelector(".tile.busy .tname");
+    if (first) first.textContent = text;
+    return;
+  }
+  pendingTiles = n;
+  pendingText = text;
+  renderLibrary();
+  showHint();
+}
+
+function renderLibrary() {
+  const tiles = library.map((item) => {
+    const uses = placements.filter((p) => p.itemId === item.id).length;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = `tile${item.id === selectedItemId ? " on" : ""}`;
+    b.title = `${item.name}: drag onto the model, or double-click`;
+    b.innerHTML = `<span class="thumb checker"><img alt="" draggable="false"></span><span class="tname"></span>${uses ? `<span class="uses" title="On the model ${uses}×">${uses}</span>` : ""}`;
+    b.querySelector("img").src = item.thumbUrl;
+    b.querySelector(".tname").textContent = item.name;
+    b.addEventListener("click", () => selectItem(item.id));
+    b.addEventListener("dblclick", () => placeItem(item));
+    b.addEventListener("pointerdown", (e) => startTileDrag(e, item));
+    return b;
+  });
+  for (let i = 0; i < pendingTiles; i++) {
+    const b = document.createElement("div");
+    b.className = "tile busy";
+    b.innerHTML = `<span class="thumb checker"><span class="spinner"></span></span><span class="tname"></span>`;
+    b.querySelector(".tname").textContent = i ? "Waiting…" : pendingText;
+    tiles.push(b);
+  }
+  $("libgrid").replaceChildren(...tiles, $("libadd"));
+  $("libcount").textContent = library.length ? String(library.length) : "";
+  renderDetail();
+}
+
+function renderDetail() {
+  const item = byId(selectedItemId);
+  $("libdetail").hidden = !item;
+  if (!item) return;
+  const uses = placements.filter((p) => p.itemId === item.id).length;
+  $("libname").textContent = item.name;
+  $("libname").title = item.name;
+  $("libuses").textContent = uses ? `on the model ${uses}×` : "not on the model";
+  $("libedit").hidden = !item.source;
+  $("libplace").disabled = !mesh;
+  const list = filamentList();
+  $("artcolors").replaceChildren(
+    ...item.art.colors.map((c) => {
+      const t = target(item, c.hex);
       const li = document.createElement("li");
-      const options = [`<option value="0">Don't paint</option>`]
-        .concat(filaments.map((h, i) => `<option value="${i + 1}">Filament ${i + 1}${i === 0 ? " (model)" : ""}</option>`))
-        .concat(filaments.length < MAX_FILAMENTS ? [`<option value="new">New filament</option>`] : []);
+      const opts = [[0, "Don't paint"], ["base", "Filament 1 (model)"]];
+      list.slice(1).forEach((hex, i) => opts.push([hex, `Filament ${i + 2}`]));
+      if (!list.includes(c.hex)) opts.push([c.hex, "New filament"]);
+      if (t !== 0 && t !== "base" && t !== c.hex && !list.includes(t)) opts.push([t, `New filament ${t}`]);
       li.innerHTML = `
         <span class="swatch" title="Color in the artwork"></span>
         <span class="hex">${c.hex}</span>
         <span class="arrow" aria-hidden="true">→</span>
         <span class="swatch target" title="Filament color"></span>
-        <select aria-label="Filament for ${c.hex}">${options.join("")}</select>`;
+        <select aria-label="Filament for ${c.hex}"></select>`;
       li.querySelector(".swatch").style.background = c.hex;
-      const target = li.querySelector(".target");
-      target.style.background = c.fil ? filaments[c.fil - 1] : "transparent";
-      target.classList.toggle("none", !c.fil);
+      const sw = li.querySelector(".target");
+      const shown = colorOf(item)(c.hex);
+      sw.style.background = shown || "transparent";
+      sw.classList.toggle("none", !shown);
       const sel = li.querySelector("select");
-      sel.value = String(c.fil);
+      for (const [value, label] of opts) sel.add(new Option(label, String(value)));
+      sel.value = String(t);
       sel.addEventListener("change", () => {
-        if (sel.value === "new") {
-          filaments.push(c.hex);
-          c.fil = filaments.length;
-          updatePalette();
-          renderFilaments();
-        } else c.fil = Number(sel.value);
-        renderArtwork();
-        requestRender();
+        const v = sel.value === "0" ? 0 : sel.value;
+        if (v === c.hex) delete item.map[c.hex];
+        else item.map[c.hex] = v;
+        item.version++;
+        redrawItem(item);
+        persist(item);
+        refresh();
       });
       return li;
     }),
   );
-  updateDecalUniforms();
+}
+
+$("libadd").addEventListener("click", () => $("libfile").click());
+$("libfile").addEventListener("change", () => {
+  const files = [...$("libfile").files];
+  $("libfile").value = "";
+  if (files.length) vector.addFiles(files);
+});
+$("libplace").addEventListener("click", () => {
+  const item = byId(selectedItemId);
+  if (item) placeItem(item);
+});
+$("libedit").addEventListener("click", () => {
+  const item = byId(selectedItemId);
+  if (item?.source) vector.edit(item);
+});
+$("libdelete").addEventListener("click", () => {
+  const item = byId(selectedItemId);
+  if (item) deleteItem(item);
+});
+
+async function loadLibrary() {
+  const records = await store.loadAll();
+  const loaded = [];
+  for (const r of records.sort((a, b) => a.created - b.created)) {
+    if (library.some((i) => i.id === r.id)) continue;
+    try {
+      const item = { ...r, map: r.map || {}, source: r.source || null, art: parseArt(r.svg, r.name), rev: 0, version: 1, thumbUrl: "", texture: null };
+      drawThumb(item);
+      loaded.push(item);
+    } catch (err) {
+      console.warn("Library item skipped:", r.name, err);
+    }
+  }
+  library.unshift(...loaded);
+  refresh();
+}
+
+// --- Filaments -------------------------------------------------------------------------------
+
+function filamentList() {
+  const list = [baseColor];
+  for (const p of placements) {
+    if (p.hidden) continue;
+    const item = byId(p.itemId);
+    for (const c of item.art.colors) {
+      const t = target(item, c.hex);
+      if (t && t !== "base" && !list.includes(t)) list.push(t);
+    }
+  }
+  return list;
+}
+const filNumber = (item, hex, list) => {
+  const t = target(item, hex);
+  return t === 0 ? 0 : t === "base" ? 1 : list.indexOf(t) + 1;
+};
+
+// A filament's color changed: every artwork color going to it follows.
+function recolorFilament(index, from, to) {
+  if (index === 0) {
+    baseColor = to;
+    baseMaterial.uniforms.uBase.value.set(to);
+    prefs.set("baseColor", to);
+    for (const item of library) if (Object.values(item.map).includes("base")) redrawItem(item);
+  } else {
+    for (const item of library) {
+      let hit = false;
+      for (const c of item.art.colors)
+        if (target(item, c.hex) === from) {
+          item.map[c.hex] = to;
+          hit = true;
+        }
+      if (hit) {
+        item.version++;
+        redrawItem(item);
+      }
+    }
+  }
+  requestRender();
 }
 
 function renderFilaments() {
-  const used = new Set(mesh ? mesh.fil : []);
-  if (art) for (const c of art.colors) used.add(c.fil);
+  const list = filamentList();
   $("filaments").replaceChildren(
-    ...filaments.map((hex, i) => {
+    ...list.map((hex, i) => {
       const li = document.createElement("li");
       li.innerHTML = `
         <label class="swatch" title="Change this filament's color"><input type="color" value="${hex}"></label>
         <span>Filament ${i + 1}</span>
-        <span class="dim">${i === 0 ? "model" : used.has(i + 1) ? "" : "unused"}</span>`;
+        <span class="dim">${i === 0 ? "model" : ""}</span>`;
       const sw = li.querySelector(".swatch");
       sw.style.background = hex;
       const input = li.querySelector("input");
+      let from = hex, frame = 0;
       input.addEventListener("input", () => {
-        filaments[i] = input.value.toLowerCase();
-        sw.style.background = filaments[i];
-        updatePalette();
+        cancelAnimationFrame(frame);
+        frame = requestAnimationFrame(() => {
+          const to = input.value.toLowerCase();
+          if (to === from) return;
+          recolorFilament(i, from, to);
+          from = to;
+          sw.style.background = to;
+        });
       });
-      input.addEventListener("change", () => renderArtwork());
+      input.addEventListener("change", () => {
+        for (const item of library) persist(item);
+        refresh();
+      });
       return li;
     }),
   );
+  $("filcount").textContent = `${list.length} in use`;
+  $("amsnote").hidden = list.length <= AMS_SLOTS;
+  $("amsnote").textContent = list.length > MAX_FILAMENTS
+    ? `${list.length} filaments: the slicer takes at most ${MAX_FILAMENTS}. Send some artwork colors to an existing filament (step 2).`
+    : `More than ${AMS_SLOTS} filaments: one AMS holds ${AMS_SLOTS}. To use fewer, send some artwork colors to an existing filament (step 2).`;
 }
 
-// --- Decal placement -----------------------------------------------------------------------
+// --- Placements ------------------------------------------------------------------------------
 
-function basis() {
-  const a = (decal.angle * Math.PI) / 180;
-  const U = decal.U0.clone().multiplyScalar(Math.cos(a)).addScaledVector(decal.V0, Math.sin(a));
-  const V = decal.V0.clone().multiplyScalar(Math.cos(a)).addScaledVector(decal.U0, -Math.sin(a));
-  if (decal.mirror) U.negate();
+function makeOverlay() {
+  const material = new THREE.ShaderMaterial({
+    uniforms: {
+      uCam: { value: camera.position },
+      uC: { value: new THREE.Vector3() },
+      uU: { value: new THREE.Vector3() },
+      uV: { value: new THREE.Vector3() },
+      uN: { value: new THREE.Vector3() },
+      uK: { value: 1 },
+      uVB: { value: new THREE.Vector4(0, 0, 1, 1) },
+      uDepth: { value: 1 },
+      uCosMin: { value: 0 },
+      uTex: { value: placeholder },
+    },
+    vertexShader: VERTEX,
+    fragmentShader: OVERLAY,
+    transparent: true,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -4,
+  });
+  const m = new THREE.Mesh(model.geometry, material);
+  scene.add(m);
+  return m;
+}
+
+// A width that suits the model: 40% of its largest size, but no wider than 80% of its middle size
+// (so a tall, narrow part gets artwork that fits across it). The same artwork again: its last size.
+function sizeFor(item) {
+  const last = placements.findLast((p) => p.itemId === item.id);
+  if (last) return last.size;
+  if (!mesh) return 40;
+  const s = model.geometry.boundingBox.getSize(new THREE.Vector3());
+  const [, mid, big] = [s.x, s.y, s.z].sort((a, b) => a - b);
+  return Math.max(5, Math.round(Math.min(big * 0.4, mid * 0.8, 120)));
+}
+
+function newPlacement(item, src = null) {
+  const v = (a, d) => new THREE.Vector3(...(a || d));
+  const size = src?.size ?? sizeFor(item);
+  const p = {
+    id: src?.id ?? `p${++placementSeq}`,
+    itemId: item.id,
+    C: v(src?.C, [0, 0, 0]),
+    N: v(src?.N, [0, 0, 1]),
+    U0: v(src?.U0, [1, 0, 0]),
+    V0: v(src?.V0, [0, 1, 0]),
+    angle: src?.angle ?? 0,
+    size,
+    depth: src?.depth ?? Math.max(2, Math.round(size * 0.25)),
+    maxAngle: src?.maxAngle ?? 75,
+    mirror: src?.mirror ?? false,
+    hidden: src?.hidden ?? false,
+  };
+  ensureTexture(item);
+  p.overlay = makeOverlay();
+  return p;
+}
+
+function disposePlacement(p) {
+  scene.remove(p.overlay);
+  p.overlay.material.dispose();
+}
+
+function basis(p) {
+  const a = (p.angle * Math.PI) / 180;
+  const U = p.U0.clone().multiplyScalar(Math.cos(a)).addScaledVector(p.V0, Math.sin(a));
+  const V = p.V0.clone().multiplyScalar(Math.cos(a)).addScaledVector(p.U0, -Math.sin(a));
+  if (p.mirror) U.negate();
   return { U, V };
 }
 
-function heightOf(size) {
-  return art ? (size * art.viewBox[3]) / art.viewBox[2] : size;
-}
+const heightOf = (p) => {
+  const vb = byId(p.itemId).art.viewBox;
+  return (p.size * vb[3]) / vb[2];
+};
 
-// Move the decal to point/normal. fresh: pick "up" anew (world Z, or the screen's up on
-// horizontal faces); otherwise carry the current up direction along.
-function placeAt(point, normal, fresh) {
-  decal.C.copy(point);
-  decal.N.copy(normal).normalize();
+// Move a placement to point/normal. fresh: pick "up" anew (world Z, or the screen's up on
+// horizontal faces); otherwise carry its current up direction along.
+function orient(p, point, normal, fresh) {
+  p.C.copy(point);
+  p.N.copy(normal).normalize();
   let ref;
   if (fresh) {
-    ref = Math.abs(decal.N.z) < 0.95 ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
-  } else ref = decal.V0.clone();
-  ref.addScaledVector(decal.N, -ref.dot(decal.N));
-  if (ref.lengthSq() < 1e-8) ref = new THREE.Vector3(1, 0, 0).addScaledVector(decal.N, -decal.N.x);
-  decal.V0.copy(ref.normalize());
-  decal.U0.crossVectors(decal.V0, decal.N).normalize();
-  decal.placed = true;
-  updateDecalUniforms();
-  updateButtons();
+    ref = Math.abs(p.N.z) < 0.95 ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
+  } else ref = p.V0.clone();
+  ref.addScaledVector(p.N, -ref.dot(p.N));
+  if (ref.lengthSq() < 1e-8) ref = new THREE.Vector3(1, 0, 0).addScaledVector(p.N, -p.N.x);
+  p.V0.copy(ref.normalize());
+  p.U0.crossVectors(p.V0, p.N).normalize();
 }
 
-function updateDecalUniforms() {
-  const on = !!(art && decal.placed && mesh);
-  uniforms.uDecalOn.value = on;
-  frame.visible = on;
-  if (on) {
-    const { U, V } = basis();
-    uniforms.uU.value.copy(U);
-    uniforms.uV.value.copy(V);
-    uniforms.uK.value = art.viewBox[2] / decal.size;
-    uniforms.uVB.value.set(...art.viewBox);
-    uniforms.uDepth.value = decal.depth;
-    uniforms.uCosMin.value = Math.cos((decal.maxAngle * Math.PI) / 180);
-    const w = decal.size / 2, h = heightOf(decal.size) / 2;
-    const pts = [[-w, h], [w, h], [w, -h], [-w, -h]].map(([a, b]) => decal.C.clone().addScaledVector(U, a).addScaledVector(V, b));
+function updateOverlay(p) {
+  const item = byId(p.itemId);
+  const u = p.overlay.material.uniforms;
+  const { U, V } = basis(p);
+  u.uC.value.copy(p.C);
+  u.uN.value.copy(p.N);
+  u.uU.value.copy(U);
+  u.uV.value.copy(V);
+  u.uK.value = item.art.viewBox[2] / p.size;
+  u.uVB.value.set(...item.art.viewBox);
+  u.uDepth.value = p.depth;
+  u.uCosMin.value = Math.cos((p.maxAngle * Math.PI) / 180);
+  u.uTex.value = ensureTexture(item);
+  p.overlay.visible = !!mesh && !p.hidden;
+  if (p.id === selectedId) updateFrame();
+  requestRender();
+}
+
+function updateFrame() {
+  const p = selected();
+  frame.visible = !!(p && mesh && !p.hidden);
+  if (frame.visible) {
+    const { U, V } = basis(p);
+    const w = p.size / 2, h = heightOf(p) / 2;
+    const pts = [[-w, h], [w, h], [w, -h], [-w, -h]].map(([a, b]) => p.C.clone().addScaledVector(U, a).addScaledVector(V, b));
     frame.geometry.dispose();
     frame.geometry = new THREE.BufferGeometry().setFromPoints(pts);
   }
@@ -502,86 +789,188 @@ function updateDecalUniforms() {
 }
 
 const raycaster = new THREE.Raycaster();
-function pick(event) {
+function pickNdc(x, y) {
   if (!model.visible) return null;
-  const r = renderer.domElement.getBoundingClientRect();
-  const ndc = new THREE.Vector2(((event.clientX - r.left) / r.width) * 2 - 1, -((event.clientY - r.top) / r.height) * 2 + 1);
-  raycaster.setFromCamera(ndc, camera);
-  const hit = raycaster.intersectObject(model, false)[0];
+  camera.updateMatrixWorld();  // the camera may have moved since the last frame (fitCamera)
+  raycaster.setFromCamera(new THREE.Vector2(x, y), camera);
+  return hitInfo(raycaster.intersectObject(model, false)[0], raycaster.ray.direction);
+}
+function pickRay(origin, dir) {
+  if (!model.visible) return null;
+  raycaster.set(origin, dir);
+  return hitInfo(raycaster.intersectObject(model, false)[0], dir);
+}
+function hitInfo(hit, dir) {
   if (!hit) return null;
-  const n = model.geometry.getAttribute("aFaceN");
-  const normal = new THREE.Vector3().fromBufferAttribute(n, hit.face.a);
-  // Clicked from behind (inside a hollow part): use the side facing the camera.
-  if (normal.dot(raycaster.ray.direction) > 0) normal.negate();
+  const normal = new THREE.Vector3().fromBufferAttribute(model.geometry.getAttribute("aFaceN"), hit.face.a);
+  // Hit from behind (inside a hollow part): use the side facing the viewer.
+  if (normal.dot(dir) > 0) normal.negate();
   return { point: hit.point, normal };
 }
-
-function onDecal(hit) {
-  if (!decal.placed || !art || !hit) return false;
-  const { U, V } = basis();
-  const d = hit.point.clone().sub(decal.C);
-  return Math.abs(d.dot(U)) <= decal.size / 2 && Math.abs(d.dot(V)) <= heightOf(decal.size) / 2 && Math.abs(d.dot(decal.N)) <= decal.depth;
+function pickClient(x, y) {
+  const r = renderer.domElement.getBoundingClientRect();
+  if (x < r.left || x > r.right || y < r.top || y > r.bottom) return null;
+  return pickNdc(((x - r.left) / r.width) * 2 - 1, -((y - r.top) / r.height) * 2 + 1);
+}
+// Where the view looks at the model.
+function viewHit() {
+  for (const [x, y] of [[0, 0], [0, 0.15], [0, -0.15], [0.15, 0], [-0.15, 0], [0, 0.3], [0, -0.3]]) {
+    const hit = pickNdc(x, y);
+    if (hit) return hit;
+  }
+  return null;
 }
 
-let drag = null;  // {id} while moving the decal
-let down = null;  // pointerdown position for click detection
-const canvas = renderer.domElement;
-canvas.addEventListener(
-  "pointerdown",
-  (e) => {
-    if (e.button !== 0) return;
-    down = { x: e.clientX, y: e.clientY };
-    if (!art || !mesh) return;
-    const hit = pick(e);
-    if (onDecal(hit)) {
-      drag = { id: e.pointerId };
-      canvas.setPointerCapture(e.pointerId);
-      e.stopImmediatePropagation();  // not an orbit
-      canvas.style.cursor = "grabbing";
-    }
-  },
-  { capture: true },
-);
-let moveQueued = null;
-canvas.addEventListener("pointermove", (e) => {
-  if (!art || !mesh) return;
-  const first = !moveQueued;
-  moveQueued = e;
-  if (!first) return;
-  requestAnimationFrame(() => {
-    const ev = moveQueued;
-    moveQueued = null;
-    const hit = pick(ev);
-    if (drag) {
-      if (hit) placeAt(hit.point, hit.normal, false);
-    } else if (!ev.buttons) canvas.style.cursor = onDecal(hit) ? "grab" : hit ? "crosshair" : "";
-  });
+function onPlacement(p, hit) {
+  if (!hit || p.hidden) return false;
+  const { U, V } = basis(p);
+  const d = hit.point.clone().sub(p.C);
+  return Math.abs(d.dot(U)) <= p.size / 2 && Math.abs(d.dot(V)) <= heightOf(p) / 2 && Math.abs(d.dot(p.N)) <= p.depth;
+}
+function placementAt(hit) {
+  for (let i = placements.length - 1; i >= 0; i--) if (onPlacement(placements[i], hit)) return placements[i];
+  return null;
+}
+
+// Puts an artwork on the model: at the client point `at` when that is on the model, else where
+// the view looks. Returns the placement.
+export function placeItem(item, { at = null } = {}) {
+  if (!mesh) {
+    toast("Open a model first (step 1).", { error: true });
+    return null;
+  }
+  const hit = (at && pickClient(at.x, at.y)) || viewHit();
+  if (!hit) {
+    toast("Turn the model so you can see it, then try again.", { error: true });
+    return null;
+  }
+  checkpoint();
+  const p = newPlacement(item);
+  orient(p, hit.point, hit.normal, true);
+  placements.push(p);
+  selectedId = p.id;
+  selectedItemId = item.id;
+  refresh();
+  say("Placed. Drag it to move it. Shift+scroll: size, Alt+scroll: turn.");
+  return p;
+}
+
+function select(id) {
+  selectedId = id;
+  const p = selected();
+  if (p) selectedItemId = p.itemId;
+  refresh();
+}
+
+function removePlacement(p) {
+  checkpoint();
+  disposePlacement(p);
+  placements = placements.filter((q) => q !== p);
+  if (selectedId === p.id) selectedId = null;
+  dropUnusedTextures();
+  refresh();
+}
+
+// A copy next to the original (moved sideways along the surface when there is room).
+function duplicate(p) {
+  checkpoint();
+  const item = byId(p.itemId);
+  const q = newPlacement(item, { ...snapshotOf(p), id: undefined });
+  const { U } = basis(p);
+  const off = p.C.clone().addScaledVector(U, p.size * 0.6).addScaledVector(p.N, p.depth);
+  const hit = pickRay(off, p.N.clone().negate());
+  if (hit) orient(q, hit.point, hit.normal, false);
+  placements.push(q);
+  selectedId = q.id;
+  refresh();
+}
+
+// --- Undo / redo (placements only) -----------------------------------------------------------
+
+const snapshotOf = (p) => ({
+  id: p.id, itemId: p.itemId, C: p.C.toArray(), N: p.N.toArray(), U0: p.U0.toArray(), V0: p.V0.toArray(),
+  angle: p.angle, size: p.size, depth: p.depth, maxAngle: p.maxAngle, mirror: p.mirror, hidden: p.hidden,
 });
-canvas.addEventListener("pointerup", (e) => {
-  if (drag) {
-    drag = null;
-    canvas.style.cursor = "grab";
+let lastTag = null, lastTime = 0;
+// Call before a change. Changes with the same tag in quick succession (a slider drag, scrolling,
+// held keys) are one undo step.
+function checkpoint(tag = null) {
+  const now = performance.now();
+  if (tag && tag === lastTag && now - lastTime < 800) {
+    lastTime = now;
     return;
   }
-  if (e.button !== 0 || !down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
-  if (!art || !mesh) return;
-  const hit = pick(e);
-  if (hit) {
-    placeAt(hit.point, hit.normal, true);
-    status("Drag the artwork to move it, then Apply paint.");
-  }
-});
-
-// Turn the decal to face the camera (projects straight along the view).
-function faceCamera() {
-  if (!decal.placed) return;
-  const dir = camera.getWorldDirection(new THREE.Vector3()).negate();
-  decal.N.copy(dir);
-  decal.V0.copy(new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion));
-  placeAt(decal.C.clone(), dir, false);
+  lastTag = tag;
+  lastTime = now;
+  undoStack.push(placements.map(snapshotOf));
+  if (undoStack.length > 100) undoStack.shift();
+  redoStack = [];
 }
+function restore(snap) {
+  for (const p of placements) disposePlacement(p);
+  placements = snap.filter((s) => byId(s.itemId)).map((s) => newPlacement(byId(s.itemId), s));
+  if (!placements.some((p) => p.id === selectedId)) selectedId = null;
+  dropUnusedTextures();
+  lastTag = null;
+  refresh();
+}
+function undo() {
+  if (!undoStack.length) return;
+  redoStack.push(placements.map(snapshotOf));
+  restore(undoStack.pop());
+  say("Undone. Ctrl+Y brings it back.");
+}
+function redo() {
+  if (!redoStack.length) return;
+  undoStack.push(placements.map(snapshotOf));
+  restore(redoStack.pop());
+  say("Redone.");
+}
+$("undo3d").addEventListener("click", undo);
+$("redo3d").addEventListener("click", redo);
 
-// --- Controls ------------------------------------------------------------------------------
+// --- Panel ---------------------------------------------------------------------------------
+
+const EYE = `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 10s3-5.5 8-5.5S18 10 18 10s-3 5.5-8 5.5S2 10 2 10z"/><circle cx="10" cy="10" r="2.5"/></svg>`;
+const EYE_OFF = `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 3l14 14M8.2 5A8 8 0 0 1 10 4.5c5 0 8 5.5 8 5.5a14 14 0 0 1-2.4 3M12 15.2a7 7 0 0 1-2 .3c-5 0-8-5.5-8-5.5a14 14 0 0 1 3-3.6"/></svg>`;
+const fmt = (v) => (Math.round(v * 10) / 10).toString();
+
+// Top of the list = painted last (on top).
+function renderLayers() {
+  $("layers").replaceChildren(
+    ...[...placements].reverse().map((p) => {
+      const item = byId(p.itemId);
+      const li = document.createElement("li");
+      li.className = `${p.id === selectedId ? "on" : ""}${p.hidden ? " off" : ""}`;
+      li.innerHTML = `<img alt=""><span class="lname"></span><span class="size">${fmt(p.size)} mm</span>
+        <button type="button" class="eye" title="${p.hidden ? "Show" : "Hide"} (hidden artwork is not exported)">${p.hidden ? EYE_OFF : EYE}</button>
+        <button type="button" class="del" title="Remove from the model">×</button>`;
+      li.querySelector("img").src = item.thumbUrl;
+      li.querySelector(".lname").textContent = item.name;
+      li.addEventListener("click", () => select(p.id));
+      li.querySelector(".eye").addEventListener("click", (e) => {
+        e.stopPropagation();
+        checkpoint();
+        p.hidden = !p.hidden;
+        refresh();
+      });
+      li.querySelector(".del").addEventListener("click", (e) => {
+        e.stopPropagation();
+        removePlacement(p);
+      });
+      return li;
+    }),
+  );
+  $("placecount").textContent = placements.length ? String(placements.length) : "";
+  $("layershint").hidden = placements.length > 0;
+  $("layershint").textContent = !mesh ? "Open a model first." : library.length ? "Drag artwork from the library onto the model." : "Add artwork to the library first.";
+  const p = selected();
+  $("placectl").hidden = !p;
+  if (p) {
+    $("selname").textContent = byId(p.itemId).name;
+    $("artsize").textContent = `${fmt(p.size)} × ${fmt(heightOf(p))} mm`;
+  }
+}
 
 const sliders = [
   ["size", "dsize", "dsizen"],
@@ -591,102 +980,264 @@ const sliders = [
 ];
 for (const [key, range, num] of sliders) {
   const onInput = (src) => {
+    const p = selected();
     const v = Number(src.value);
-    if (!Number.isFinite(v)) return;
-    decal[key] = v;
+    if (!p || !Number.isFinite(v) || v <= 0 && key !== "angle") return;
+    checkpoint(`${key}:${p.id}`);
+    p[key] = v;
     if (src.id === range) $(num).value = v;
     else $(range).value = v;
-    updateDecalUniforms();
+    changed(p);
   };
   $(range).addEventListener("input", () => onInput($(range)));
   $(num).addEventListener("input", () => onInput($(num)));
 }
+function syncSliderRanges() {
+  if (!mesh) return;
+  const s = model.geometry.boundingBox.getSize(new THREE.Vector3());
+  const big = Math.ceil(Math.max(s.x, s.y, s.z) * 1.5);
+  $("dsize").max = Math.max(50, big);
+  $("ddepth").max = Math.max(20, big);
+}
 function syncControls() {
-  if (mesh) {
-    const s = model.geometry.boundingBox.getSize(new THREE.Vector3());
-    const big = Math.ceil(Math.max(s.x, s.y, s.z) * 1.5);
-    $("dsize").max = Math.max(50, big);
-    $("ddepth").max = Math.max(20, big);
-  }
+  const p = selected();
+  if (!p) return;
   for (const [key, range, num] of sliders) {
-    $(range).value = decal[key];
-    $(num).value = decal[key];
+    $(range).value = p[key];
+    if (document.activeElement !== $(num)) $(num).value = p[key];
   }
-  $("dmirror").checked = decal.mirror;
+  $("dmirror").checked = p.mirror;
 }
 $("dmirror").addEventListener("change", () => {
-  decal.mirror = $("dmirror").checked;
-  updateDecalUniforms();
+  const p = selected();
+  if (!p) return;
+  checkpoint();
+  p.mirror = $("dmirror").checked;
+  changed(p);
 });
-$("faceview").addEventListener("click", faceCamera);
+$("faceview").addEventListener("click", () => selected() && faceCamera(selected()));
+$("dupe").addEventListener("click", () => selected() && duplicate(selected()));
+
+// Set a placement value from a key or the scroll wheel (kept in range, controls updated).
+function setValue(p, key, v, tag) {
+  if (key === "size") v = Math.min(Number($("dsize").max) || 1000, Math.max(0.5, Math.round(v * 10) / 10));
+  if (key === "angle") v = ((((Math.round(v) + 180) % 360) + 360) % 360) - 180;
+  checkpoint(tag);
+  p[key] = v;
+  changed(p);
+}
+
+// Turn the placement to face the camera (projects straight along the view).
+function faceCamera(p) {
+  checkpoint();
+  const dir = camera.getWorldDirection(new THREE.Vector3()).negate();
+  p.V0.copy(new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion));
+  orient(p, p.C.clone(), dir, false);
+  changed(p);
+}
+
+// A placement moved or changed size: the cheap update (no list rebuilds).
+function changed(p) {
+  updateOverlay(p);
+  syncControls();
+  $("artsize").textContent = `${fmt(p.size)} × ${fmt(heightOf(p))} mm`;
+  const row = $("layers").children[placements.length - 1 - placements.indexOf(p)];
+  if (row) row.querySelector(".size").textContent = `${fmt(p.size)} mm`;
+}
+
+// Step markers: done steps get a check, the next step to do is highlighted.
+function updateSteps() {
+  const steps = [
+    ["step-model", !!mesh],
+    ["step-lib", library.length > 0],
+    ["step-place", placements.length > 0],
+  ];
+  const current = steps.find(([, done]) => !done)?.[0];
+  for (const [id, done] of steps) {
+    const block = $(id);
+    block.querySelector(".stepnum").classList.toggle("done", done);
+    block.querySelector(".stepnum").classList.toggle("active", id === current);
+    block.classList.toggle("current", id === current);
+  }
+  $("step-place").classList.toggle("waiting", !mesh);
+}
 
 function updateButtons() {
-  $("applypaint").disabled = !(mesh && art && decal.placed);
-  $("faceview").disabled = !(mesh && art && decal.placed);
-  $("undo3d").disabled = !history.length;
+  $("undo3d").disabled = !undoStack.length;
+  $("redo3d").disabled = !redoStack.length;
   $("export3mf").disabled = !mesh;
-  $("usevector").disabled = !svgSource;
+  $("libplace").disabled = !mesh;
+  viewport.classList.toggle("empty", !mesh);
+  updateSteps();
 }
 
-// Returns true when the paint was baked into the mesh.
-async function applyPaint() {
-  if (!mesh || !art || !decal.placed) return false;
-  const map = new Map(art.colors.map((c) => [c.hex, c.fil]));
-  const paths = art.paths.filter((p) => map.get(p.hex) > 0).map((p) => ({ fil: map.get(p.hex), rule: p.rule, rings: p.rings }));
-  if (!paths.length) {
-    status("Every color is set to Don't paint.", true);
-    return false;
-  }
-  const { U, V } = basis();
-  const v3 = (v) => [v.x, v.y, v.z];
-  try {
-    busy("Painting…");
-    const out = await call({
-      type: "bake",
-      pos: mesh.pos,
-      tri: mesh.tri,
-      fil: mesh.fil,
-      decal: {
-        C: v3(decal.C), U: v3(U), V: v3(V), N: v3(decal.N),
-        size: decal.size, depth: decal.depth, cosMin: Math.cos((decal.maxAngle * Math.PI) / 180),
-      },
-      art: { key: `${art.id}:${art.colors.map((c) => c.fil).join(",")}`, viewBox: art.viewBox, paths },
-    });
-    history.push(mesh);
-    if (history.length > 20) history.shift();
-    mesh = { pos: out.pos, tri: out.tri, fil: out.fil };
-    decal.placed = false;
-    updateDecalUniforms();
-    buildGeometry();
-    renderFilaments();
-    const s = out.stats;
-    status(s.split || s.candidates ? `Painted (${(mesh.tri.length / 3).toLocaleString()} triangles). Click to place it again, or export.` : "Nothing was painted: the artwork is not on the surface here.");
-    return true;
-  } catch (err) {
-    console.error(err);
-    status(`Painting failed: ${err.message}`, true);
-    return false;
-  } finally {
-    busy(null);
-    updateButtons();
-  }
-}
-$("applypaint").addEventListener("click", applyPaint);
-
-function undoPaint() {
-  if (!history.length) return;
-  mesh = history.pop();
-  buildGeometry();
+// Everything after a change to the placements or the library.
+function refresh() {
+  placements.forEach((p, i) => {
+    p.overlay.renderOrder = i + 1;
+    updateOverlay(p);
+  });
+  updateFrame();
+  renderLayers();
+  syncControls();
+  renderLibrary();
   renderFilaments();
   updateButtons();
-  status("Undone.");
+  showHint();
 }
-$("undo3d").addEventListener("click", undoPaint);
-document.addEventListener("keydown", (e) => {
-  if ($("studio").hidden || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "z" || e.target.closest("input, select")) return;
-  e.preventDefault();
-  undoPaint();
+
+// --- Pointer: select, drag, drop from the library --------------------------------------------
+
+let drag = null;  // {id, p, moved} while moving a placement
+let down = null;  // pointerdown position for click detection
+const canvas = renderer.domElement;
+canvas.addEventListener(
+  "pointerdown",
+  (e) => {
+    if (e.button !== 0) return;
+    down = { x: e.clientX, y: e.clientY };
+    if (!mesh) return;
+    const p = placementAt(pick(e));
+    if (!p) return;
+    if (p.id !== selectedId) select(p.id);
+    drag = { id: e.pointerId, p, moved: false };
+    canvas.setPointerCapture(e.pointerId);
+    e.stopImmediatePropagation();  // not an orbit
+    canvas.style.cursor = "grabbing";
+  },
+  { capture: true },
+);
+function pick(e) {
+  return pickClient(e.clientX, e.clientY);
+}
+let moveQueued = null;
+canvas.addEventListener("pointermove", (e) => {
+  if (!mesh) return;
+  const first = !moveQueued;
+  moveQueued = e;
+  if (!first) return;
+  requestAnimationFrame(() => {
+    const ev = moveQueued;
+    moveQueued = null;
+    const hit = pick(ev);
+    if (drag) {
+      if (!hit) return;
+      if (!drag.moved) {
+        checkpoint();
+        drag.moved = true;
+      }
+      orient(drag.p, hit.point, hit.normal, false);
+      changed(drag.p);
+    } else if (!ev.buttons) canvas.style.cursor = placementAt(hit) ? "grab" : "";
+  });
 });
+canvas.addEventListener("pointerup", (e) => {
+  if (drag) {
+    drag = null;
+    canvas.style.cursor = "grab";
+    return;
+  }
+  if (e.button !== 0 || !down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
+  if (selectedId) select(null);  // a click on the model or the background: select none
+});
+
+// Dragging a library tile onto the model: while over the model the artwork is shown where it
+// would land; let go to keep it there. Esc or letting go elsewhere cancels.
+let tileDrag = null;  // {item, x0, y0, started, ghost, p (preview placement), before (undo snapshot)}
+function startTileDrag(e, item) {
+  if (e.button !== 0) return;
+  e.preventDefault();  // no text selection
+  tileDrag = { item, x0: e.clientX, y0: e.clientY, started: false, ghost: null, p: null, before: null };
+  window.addEventListener("pointermove", moveTileDrag);
+  window.addEventListener("pointerup", endTileDrag);
+  window.addEventListener("pointercancel", cancelTileDrag);
+}
+function moveTileDrag(e) {
+  const d = tileDrag;
+  if (!d) return;
+  if (!d.started) {
+    if (Math.hypot(e.clientX - d.x0, e.clientY - d.y0) < 5) return;
+    d.started = true;
+    d.ghost = document.createElement("img");
+    d.ghost.className = "dragghost";
+    d.ghost.src = d.item.thumbUrl;
+    document.body.append(d.ghost);
+    document.body.classList.add("dragging-art");
+  }
+  const hit = mesh ? pickClient(e.clientX, e.clientY) : null;
+  viewport.classList.toggle("dragover", !!hit);
+  if (hit) {
+    if (!d.p) {
+      d.before = placements.map(snapshotOf);
+      d.p = newPlacement(d.item);
+      placements.push(d.p);
+      d.p.overlay.renderOrder = placements.length;
+      selectedId = d.p.id;
+    }
+    orient(d.p, hit.point, hit.normal, true);
+    updateOverlay(d.p);
+    updateFrame();
+  } else dropPreview();
+  d.ghost.hidden = !!hit;
+  d.ghost.style.transform = `translate(${e.clientX}px, ${e.clientY}px)`;
+}
+function dropPreview() {
+  const d = tileDrag;
+  if (!d?.p) return;
+  disposePlacement(d.p);
+  placements = placements.filter((q) => q !== d.p);
+  selectedId = null;
+  d.p = null;
+  updateFrame();
+}
+function stopTileDrag() {
+  window.removeEventListener("pointermove", moveTileDrag);
+  window.removeEventListener("pointerup", endTileDrag);
+  window.removeEventListener("pointercancel", cancelTileDrag);
+  tileDrag?.ghost?.remove();
+  document.body.classList.remove("dragging-art");
+  viewport.classList.remove("dragover");
+  tileDrag = null;
+}
+function endTileDrag(e) {
+  const d = tileDrag;
+  if (!d) return;
+  if (d.p) {
+    undoStack.push(d.before);
+    redoStack = [];
+    lastTag = null;
+    selectedItemId = d.item.id;
+    stopTileDrag();
+    refresh();
+    say("Placed. Drag it to move it. Shift+scroll: size, Alt+scroll: turn.");
+    return;
+  }
+  const overViewport = d.started && viewport.contains(document.elementFromPoint(e.clientX, e.clientY));
+  stopTileDrag();
+  if (overViewport) toast(mesh ? "Let go over the model to place it there." : "Open a model first (step 1).", { error: !mesh });
+}
+function cancelTileDrag() {
+  dropPreview();
+  stopTileDrag();
+  refresh();
+}
+
+// Shift + scroll resizes the selected artwork, Alt + scroll turns it (plain scroll zooms the view).
+viewport.addEventListener(
+  "wheel",
+  (e) => {
+    const p = selected();
+    if (!(e.shiftKey || e.altKey) || !p || !mesh) return;
+    e.preventDefault();
+    e.stopPropagation();  // not a zoom
+    const d = e.deltaY || e.deltaX;
+    if (e.shiftKey) setValue(p, "size", p.size * Math.exp(-d * 0.0015), `wheel-size:${p.id}`);
+    else setValue(p, "angle", p.angle + Math.sign(d) * 5, `wheel-angle:${p.id}`);
+  },
+  { capture: true, passive: false },
+);
+
+// --- Export ----------------------------------------------------------------------------------
 
 let bambuTemplate = null;
 const loadBambuTemplate = async () =>
@@ -695,95 +1246,191 @@ const loadBambuTemplate = async () =>
     return r.json();
   }));
 
-$("slicer").value = localStorage.getItem("vectorizer.slicer") || "bambu";
-$("slicer").addEventListener("change", () => localStorage.setItem("vectorizer.slicer", $("slicer").value));
+$("slicer").value = prefs.get("slicer", "bambu");
+$("slicer").addEventListener("change", () => prefs.set("slicer", $("slicer").value));
 
-$("export3mf").addEventListener("click", async () => {
+// The model with every visible placement baked in, in order. Returns {mesh, filaments, missed}
+// (missed: placements that painted nothing because they are not on the surface).
+async function bakeAll(onProgress = () => {}) {
+  const list = filamentList();
+  const visible = placements.filter((p) => !p.hidden);
+  let m = mesh;
+  let missed = 0;
+  for (let i = 0; i < visible.length; i++) {
+    onProgress(i, visible.length);
+    const p = visible[i], item = byId(p.itemId);
+    const fils = item.art.colors.map((c) => filNumber(item, c.hex, list));
+    const filOf = new Map(item.art.colors.map((c, k) => [c.hex, fils[k]]));
+    const paths = item.art.paths.filter((path) => filOf.get(path.hex) > 0)
+      .map((path) => ({ fil: filOf.get(path.hex), rule: path.rule, rings: path.rings }));
+    if (!paths.length) continue;
+    const { U, V } = basis(p);
+    const v3 = (v) => [v.x, v.y, v.z];
+    const out = await call({
+      type: "bake",
+      pos: m.pos,
+      tri: m.tri,
+      fil: m.fil,
+      decal: { C: v3(p.C), U: v3(U), V: v3(V), N: v3(p.N), size: p.size, depth: p.depth, cosMin: Math.cos((p.maxAngle * Math.PI) / 180) },
+      art: { key: `${item.id}:${item.version}:${fils.join(",")}`, viewBox: item.art.viewBox, paths },
+    });
+    if (!(out.stats.split || out.stats.candidates)) missed++;
+    m = { pos: out.pos, tri: out.tri, fil: out.fil };
+  }
+  return { mesh: m, filaments: list, missed };
+}
+
+async function exportModel() {
   if (!mesh) return;
-  // The placed artwork is only a preview until it is applied; export what the viewport shows.
-  if (art && decal.placed && !(await applyPaint())) return;
+  const list = filamentList();
+  if (list.length > MAX_FILAMENTS) {
+    say(`${list.length} filaments: the slicer takes at most ${MAX_FILAMENTS}. Send some artwork colors to an existing filament.`, true);
+    return;
+  }
   const layout = $("slicer").value;
-  busy("Writing 3MF…");
   try {
+    const baked = await bakeAll((i, n) => busy(`Painting ${i + 1} of ${n}…`));
+    busy("Writing 3MF…");
     const bambu = layout === "bambu" ? await loadBambuTemplate() : null;
     await new Promise((r) => setTimeout(r, 30));
     // Every filament up to the highest one used, so the numbers match the slicer's.
-    const count = Math.max(1, ...mesh.fil);
-    const fils = filaments.slice(0, count);
-    const data = build3mf(mesh, { name: modelName, filaments: fils, layout, bambu });
+    let count = 1;
+    for (const f of baked.mesh.fil) if (f > count) count = f;
+    const fils = baked.filaments.slice(0, count);
+    const data = build3mf(baked.mesh, { name: modelName, filaments: fils, layout, bambu });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([data], { type: "model/3mf" }));
     a.download = `${modelName}-painted.3mf`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-    const list = fils.map((h, i) => `${i + 1} = ${h}`).join(", ");
-    status(layout === "bambu"
-      ? `Exported a Bambu project with ${count} filaments (${list}), set up for a P1S. Change the printer or filament types in the slicer if needed.`
-      : `Exported. In the slicer, set up ${count} filaments: ${list}.`);
+    const listText = fils.map((h, i) => `${i + 1} = ${h}`).join(", ");
+    const missed = baked.missed ? ` ${baked.missed} artwork${baked.missed === 1 ? " was" : "s were"} not on the surface and painted nothing.` : "";
+    say(layout === "bambu"
+      ? `Exported a Bambu project with ${count} filament${count === 1 ? "" : "s"} (${listText}), set up for a P1S.${missed}`
+      : `Exported. In the slicer, set up ${count} filament${count === 1 ? "" : "s"}: ${listText}.${missed}`, !!baked.missed);
+    toast(`Saved ${modelName}-painted.3mf`);
   } catch (err) {
     console.error(err);
-    status(`Export failed: ${err.message}`, true);
+    say(`Export failed: ${err.message}`, true);
   } finally {
     busy(null);
   }
+}
+$("export3mf").addEventListener("click", exportModel);
+
+// --- Keyboard ------------------------------------------------------------------------------
+
+document.addEventListener("keydown", (e) => {
+  if ($("studio").hidden || e.defaultPrevented || typing(e) || $("help").open) return;
+  const k = e.key;
+  if (tileDrag) {
+    if (k === "Escape") cancelTileDrag();
+    e.preventDefault();
+    return;
+  }
+  const p = selected();
+  if (e.ctrlKey || e.metaKey) {
+    const kl = k.toLowerCase();
+    if (kl === "z" && !e.shiftKey) undo();
+    else if (kl === "y" || (kl === "z" && e.shiftKey)) redo();
+    else if (kl === "s" && !e.shiftKey) exportModel();
+    else if (kl === "d" && p) duplicate(p);
+    else return;
+    e.preventDefault();
+    return;
+  }
+  if (e.altKey) return;
+  const onButton = e.target.closest?.("button, summary, a");
+  if (k === "Home") fitCamera();
+  else if (k === "Tab" && placements.length && (e.target === document.body || e.target === canvas)) {
+    const i = placements.indexOf(p);
+    const n = placements.length;
+    select(placements[(i + (e.shiftKey ? n - 1 : 1) + (i < 0 && e.shiftKey ? 1 : 0)) % n].id);
+  } else if (k === "Escape" && p) select(null);
+  else if (!p || (onButton && (k === "Enter" || k === " "))) return;
+  else if (k === "Delete" || k === "Backspace") removePlacement(p);
+  else if ("[{-_".includes(k)) setValue(p, "size", p.size / (e.shiftKey ? 1.01 : 1.1), `key-size:${p.id}`);
+  else if ("]}+=".includes(k)) setValue(p, "size", p.size * (e.shiftKey ? 1.01 : 1.1), `key-size:${p.id}`);
+  else if (k === "q" || k === "Q") setValue(p, "angle", p.angle - (e.shiftKey ? 1 : 15), `key-angle:${p.id}`);
+  else if (k === "e" || k === "E") setValue(p, "angle", p.angle + (e.shiftKey ? 1 : 15), `key-angle:${p.id}`);
+  else if (k === "m" || k === "M") {
+    checkpoint();
+    p.mirror = !p.mirror;
+    changed(p);
+  } else if (k === "c" || k === "C") faceCamera(p);
+  else return;
+  e.preventDefault();
 });
 
 // --- Files -----------------------------------------------------------------------------------
 
 $("openmodel").addEventListener("click", () => $("modelfile").click());
+$("viewdrop").addEventListener("click", () => $("modelfile").click());
 $("modelfile").addEventListener("change", () => {
   const f = $("modelfile").files[0];
   $("modelfile").value = "";
   if (f) loadModel(f);
 });
-$("opensvg").addEventListener("click", () => $("svgfile").click());
-$("svgfile").addEventListener("change", async () => {
-  const f = $("svgfile").files[0];
-  $("svgfile").value = "";
-  if (f) setArt(await f.text(), f.name);
-});
-$("usevector").addEventListener("click", async () => {
-  if (!svgSource) return;
-  const got = await svgSource();
-  if (got) setArt(got.svg, got.name);
-  else status("Vectorize an image first (Vectorize tab).", true);
-});
 
-for (const t of ["dragenter", "dragover"])
-  viewport.addEventListener(t, (e) => {
-    e.preventDefault();
-    viewport.classList.add("over");
-  });
-for (const t of ["dragleave", "drop"])
-  viewport.addEventListener(t, (e) => {
-    e.preventDefault();
-    viewport.classList.remove("over");
-  });
-viewport.addEventListener("drop", async (e) => {
-  for (const f of e.dataTransfer.files) {
-    if (/\.svg$/i.test(f.name) || f.type === "image/svg+xml") setArt(await f.text(), f.name);
-    else await loadModel(f);
-  }
-});
+// --- API for the vectorizer (app.js) ---------------------------------------------------------
 
-// --- API for the vectorizer -----------------------------------------------------------------
-
-export function setSvgSource(fn) {
-  svgSource = fn;
-  updateButtons();
+// api: {getSvg() => Promise<{svg, name, rev, source} | null>, revision() => number (0 = no
+// result), linkedId() / link(id): the library item the vectorizer is editing, edit(item): open it
+// in Vectorize, addFiles(files): add images / SVGs to the library}.
+export function connect(api) {
+  vector = api;
+  refresh();
 }
-export function useSvg(svg, name) {
-  setArt(svg, name);
+
+// The library item being edited in Vectorize takes the latest result.
+export async function syncLinked() {
+  const item = byId(vector.linkedId());
+  const rev = vector.revision();
+  if (!item || !rev || rev === item.rev) return;
+  const got = await vector.getSvg();
+  if (got) updateItem(item, got);
 }
-export function shown() {
+
+// Paint 3D became visible. sync: bring the artwork being edited in Vectorize up to date.
+export async function shown({ sync = true } = {}) {
   requestRender();
+  if (sync) await syncLinked();
+  refresh();
 }
 
-// For tests (tests run in the page): the current mesh.
-window.__studio = { get mesh() { return mesh; }, get filaments() { return filaments; }, decal, placeAt, applyPaint, loadModel, setArt, build3mf };
+// "Add to Paint 3D" in Vectorize: the vectorized image goes into the library (or updates its
+// library item) and onto the model if it is not there yet.
+export async function useVectorized() {
+  const got = await vector.getSvg();
+  if (!got) return;
+  const item = byId(vector.linkedId());
+  if (item) {
+    if (got.rev !== item.rev) updateItem(item, got);
+    selectedItemId = item.id;
+    if (!placements.some((p) => p.itemId === item.id)) {
+      if (mesh) placeItem(item);
+      else pendingPlace = item.id;
+    }
+    refresh();
+  } else addArtwork(got, { place: true, link: true });
+}
 
-updatePalette();
-syncControls();
-renderFilaments();
-updateButtons();
-status("Open an STL or STEP model and choose the artwork.");
+// The item's artwork matches vectorizer revision rev (it was just opened there again).
+export function setItemRev(id, rev) {
+  const item = byId(id);
+  if (item) item.rev = rev;
+}
+
+export const loadModelFile = (file) => loadModel(file);
+export const setBusy = (text) => busy(text);
+
+// For tests (tests run in the page).
+window.__studio = {
+  get mesh() { return mesh; },
+  get placements() { return placements; },
+  get library() { return library; },
+  filamentList, placeItem, addArtwork, bakeAll, build3mf, loadModel, select, undo, redo,
+};
+
+refresh();
+loadLibrary();

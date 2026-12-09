@@ -51,27 +51,26 @@ export function parseArt(svgText, name = "artwork") {
   return { id: nextId++, name, viewBox, paths, colors };
 }
 
-// Draw the artwork as it will be painted: each path in its filament's color, skipped colors left
-// out. Returns a canvas (transparent background).
-export function drawArt(art, filamentHex, maxSize = 2048) {
+// Draw the artwork as it will be painted: colorOf(hex) gives the color each artwork color is
+// painted in (its filament's), or null for colors that are not painted. Returns a canvas
+// (transparent background); pass one to draw into it again.
+export function drawArt(art, colorOf, maxSize = 2048, canvas = document.createElement("canvas")) {
   const [vx, vy, vw, vh] = art.viewBox;
   const scale = maxSize / Math.max(vw, vh);
-  const canvas = document.createElement("canvas");
   canvas.width = Math.max(1, Math.round(vw * scale));
   canvas.height = Math.max(1, Math.round(vh * scale));
   const g = canvas.getContext("2d");
   g.setTransform(scale, 0, 0, scale, -vx * scale, -vy * scale);
-  const fil = new Map(art.colors.map((c) => [c.hex, c.fil]));
   for (const p of art.paths) {
-    const f = fil.get(p.hex);
-    if (!f) continue;
+    const color = colorOf(p.hex);
+    if (!color) continue;
     const path = new Path2D();
     for (const r of p.rings) {
       path.moveTo(r[0], r[1]);
       for (let i = 2; i < r.length; i += 2) path.lineTo(r[i], r[i + 1]);
       path.closePath();
     }
-    g.fillStyle = filamentHex(f);
+    g.fillStyle = color;
     g.fill(path, p.rule);
   }
   return canvas;
