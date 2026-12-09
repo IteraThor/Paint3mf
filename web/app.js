@@ -37,7 +37,10 @@ function setProgress(fraction, text) {
 function onWorkerMessage(event) {
   const msg = event.data;
   if (msg.type === "exported") {
-    if (msg.id === exportJob) saveSvg(msg.svg);
+    if (msg.id === exportJob && exportResolve) {
+      exportResolve(msg.svg);
+      exportResolve = null;
+    }
     return;
   }
   if (msg.id !== jobId) return;
@@ -64,6 +67,8 @@ function onWorkerMessage(event) {
     setProgress(1, `Done in ${((performance.now() - started) / 1000).toFixed(1)} s`);
     $("progress").classList.add("done");
     downloadBtn.disabled = false;
+    $("to3d").disabled = false;
+    studio?.setSvgSource(svgForStudio);
   } else if (msg.type === "error") {
     converting = false;
     setProgress(0, `Failed: ${msg.message}`);
@@ -119,6 +124,7 @@ async function handleFile(file, maxPixels = 0) {
   edits = null;
   $("editpanel").hidden = true;
   downloadBtn.disabled = true;
+  $("to3d").disabled = true;
   result.innerHTML = "";
   $("summary").textContent = "";
   $("progress").classList.remove("done", "error");
@@ -198,6 +204,7 @@ fileInput.addEventListener("change", () => handleFile(fileInput.files[0]));
 );
 drop.addEventListener("drop", (e) => handleFile(e.dataTransfer.files[0]));
 document.addEventListener("paste", (e) => {
+  if (paintMode) return;
   const item = [...(e.clipboardData?.items || [])].find((i) => i.type.startsWith("image/"));
   if (item) handleFile(item.getAsFile());
 });
@@ -239,18 +246,72 @@ function saveSvg(svg) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
-downloadBtn.addEventListener("click", () => {
-  if (!currentSvg || !edits) return;
-  if (!hasEdits()) {
-    saveSvg(currentSvg);
-    return;
-  }
+// The SVG as it would be downloaded (with the edits applied); null before a conversion is done.
+let exportResolve = null;
+function finalSvg() {
+  if (!currentSvg || !edits) return Promise.resolve(null);
+  if (!hasEdits()) return Promise.resolve(mergeSameFillPaths(currentSvg));
   // Edited: the engine writes the SVG (same writer and number format as the unedited result).
-  exportJob = ++jobId;
-  const colors = new Uint32Array(edits.n);
-  for (let r = 0; r < edits.n; r++)
-    if (edits.color[r] && edits.color[r] !== edits.orig[r]) colors[r] = 0x1000000 | parseInt(edits.color[r].slice(1), 16);
-  worker.postMessage({ id: exportJob, kind: "export", flags: edits.removed.slice(), colors });
+  return new Promise((resolve) => {
+    exportJob = ++jobId;
+    exportResolve = (svg) => resolve(mergeSameFillPaths(svg));
+    const colors = new Uint32Array(edits.n);
+    for (let r = 0; r < edits.n; r++)
+      if (edits.color[r] && edits.color[r] !== edits.orig[r]) colors[r] = 0x1000000 | parseInt(edits.color[r].slice(1), 16);
+    worker.postMessage({ id: exportJob, kind: "export", flags: edits.removed.slice(), colors });
+  });
+}
+
+downloadBtn.addEventListener("click", async () => {
+  const svg = await finalSvg();
+  if (svg) saveSvg(svg);
+});
+
+// --- Paint 3D mode (studio/studio.js, loaded on first use) ----------------------------------------
+
+let studio = null;
+let paintMode = false;
+let workShown = false;
+
+async function svgForStudio() {
+  const svg = await finalSvg();
+  return svg ? { svg, name: `${currentName}.svg` } : null;
+}
+
+async function setMode(paint) {
+  paintMode = paint;
+  $("mode-vector").classList.toggle("on", !paint);
+  $("mode-paint").classList.toggle("on", paint);
+  $("mode-vector").setAttribute("aria-selected", String(!paint));
+  $("mode-paint").setAttribute("aria-selected", String(paint));
+  document.body.classList.toggle("paint-mode", paint);
+  $("studio").hidden = !paint;
+  // The Vectorize view comes back as it was (upload box or result).
+  if (paint) {
+    if (!drop.hidden || !work.hidden) workShown = !work.hidden;
+    drop.hidden = work.hidden = true;
+  } else {
+    work.hidden = !workShown;
+    drop.hidden = workShown;
+  }
+  if (paint && !studio) {
+    try {
+      studio = await import("./studio/studio.js");
+    } catch (err) {
+      console.error(err);
+      alert(`The 3D painter could not be loaded: ${err.message}`);
+      return;
+    }
+    if (currentSvg) studio.setSvgSource(svgForStudio);
+  }
+  if (paint) studio.shown();
+}
+$("mode-vector").addEventListener("click", () => setMode(false));
+$("mode-paint").addEventListener("click", () => setMode(true));
+$("to3d").addEventListener("click", async () => {
+  await setMode(true);
+  const got = await svgForStudio();
+  if (got && studio) studio.useSvg(got.svg, got.name);
 });
 
 // --- Editing: remove background, recolor, merge colors, paint shapes ------------------------
@@ -559,7 +620,7 @@ result.addEventListener("click", (e) => {
   }
 });
 document.addEventListener("keydown", (e) => {
-  if (!edits || !(e.ctrlKey || e.metaKey) || e.target.closest("input")) return;
+  if (!edits || paintMode || !(e.ctrlKey || e.metaKey) || e.target.closest("input")) return;
   const k = e.key.toLowerCase();
   if (k === "z" && !e.shiftKey) {
     e.preventDefault();

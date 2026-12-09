@@ -6,6 +6,9 @@
   <title>Vectorizer</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M4 26 L16 4 L28 26 Z' fill='%23e8590c'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="style.css">
+  <script type="importmap">
+    { "imports": { "three": "./vendor/three/three.module.js" } }
+  </script>
 </head>
 <body>
   <header class="topbar">
@@ -13,7 +16,11 @@
       <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M4 26 L16 4 L28 26 Z"/></svg>
       <span>Vectorizer</span>
     </div>
-    <p class="tagline">Bitmap to vector, entirely in your browser. Your image never leaves this page.</p>
+    <nav class="modes" role="tablist" aria-label="Mode">
+      <button id="mode-vector" type="button" role="tab" class="on" aria-selected="true">Vectorize</button>
+      <button id="mode-paint" type="button" role="tab" aria-selected="false">Paint 3D</button>
+    </nav>
+    <p class="tagline">Bitmap to vector, entirely in your browser. Your files never leave this page.</p>
   </header>
 
   <main>
@@ -58,6 +65,7 @@
             <button id="zoomin" type="button" aria-label="Zoom in">+</button>
           </div>
           <button id="another" type="button" class="btn ghost">New image</button>
+          <button id="to3d" type="button" class="btn" disabled title="Paint this artwork onto an STL or STEP model">Paint on 3D model</button>
           <button id="download" type="button" class="btn primary" disabled>Download SVG</button>
         </div>
       </div>
@@ -157,6 +165,80 @@
 
           <button id="resetedits" type="button" class="btn small ghost" disabled>Reset all edits</button>
         </aside>
+      </div>
+    </section>
+    <section id="studio" class="studio" hidden>
+      <aside class="studio-panel">
+        <div class="block">
+          <h2>Model</h2>
+          <input id="modelfile" type="file" accept=".stl,.step,.stp" hidden>
+          <button id="openmodel" type="button" class="btn">Open STL or STEP…</button>
+          <p id="modelinfo" class="dim"></p>
+        </div>
+  
+        <div class="block">
+          <h2>Artwork <span id="artname" class="dim"></span></h2>
+          <input id="svgfile" type="file" accept=".svg,image/svg+xml" hidden>
+          <div class="row">
+            <button id="usevector" type="button" class="btn small" disabled>Use vectorized image</button>
+            <button id="opensvg" type="button" class="btn small ghost">Open SVG…</button>
+          </div>
+          <div id="artthumb" class="artthumb checker"></div>
+          <ul id="artcolors" class="artcolors"></ul>
+        </div>
+  
+        <div class="block">
+          <h2>Placement</h2>
+          <p class="panel-hint">Click the model to place the artwork, drag it to move. Drag elsewhere to orbit,
+            right-drag to pan, scroll to zoom.</p>
+          <label class="slider"><span>Width</span><input id="dsize" type="range" min="1" max="300" step="0.5">
+            <input id="dsizen" type="number" min="0.5" step="0.5"><span class="unit">mm</span></label>
+          <label class="slider"><span>Rotation</span><input id="drot" type="range" min="-180" max="180" step="1">
+            <input id="drotn" type="number" min="-180" max="180" step="1"><span class="unit">°</span></label>
+          <label class="slider" title="How far in front of and behind the artwork the surface still gets painted">
+            <span>Depth</span><input id="ddepth" type="range" min="0.5" max="100" step="0.5">
+            <input id="ddepthn" type="number" min="0.1" step="0.5"><span class="unit">mm</span></label>
+          <label class="slider" title="Surfaces turned further away from the artwork than this are not painted">
+            <span>Wrap</span><input id="dmax" type="range" min="5" max="89" step="1">
+            <input id="dmaxn" type="number" min="1" max="89" step="1"><span class="unit">°</span></label>
+          <label class="check"><input id="dmirror" type="checkbox"> Mirror</label>
+          <div class="row">
+            <button id="faceview" type="button" class="btn small" disabled title="Project straight along the current view">Face the camera</button>
+            <button id="applypaint" type="button" class="btn primary small" disabled>Apply paint</button>
+          </div>
+        </div>
+  
+        <div class="block">
+          <h2>Filaments</h2>
+          <ul id="filaments" class="filaments"></ul>
+        </div>
+  
+        <div class="block">
+          <label class="slicer">
+            <span>Export for</span>
+            <select id="slicer" title="Bambu Studio and OrcaSlicer get a project with one filament per color (Bambu Lab P1S settings, change the printer in the slicer if needed)">
+              <option value="bambu">Bambu Studio / OrcaSlicer</option>
+              <option value="plain">PrusaSlicer / other</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="row panel-foot">
+          <button id="undo3d" type="button" class="btn small" disabled title="Undo the last paint (Ctrl+Z)">Undo paint</button>
+          <button id="export3mf" type="button" class="btn primary" disabled>Export 3MF</button>
+        </div>
+      </aside>
+  
+      <div class="studio-main">
+        <div id="viewport" class="viewport">
+          <div id="viewdrop" class="viewdrop">
+            <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M24 6 40 15v18L24 42 8 33V15zM8 15l16 9 16-9M24 24v18"/></svg>
+            <p><strong>Drop an STL or STEP file here</strong></p>
+            <p class="hint">An SVG dropped here becomes the artwork.</p>
+          </div>
+          <div id="busy" class="busy" hidden><span class="spinner"></span><span id="busytext"></span></div>
+        </div>
+        <p id="studiostatus" class="studiostatus"></p>
       </div>
     </section>
   </main>
