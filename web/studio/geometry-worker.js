@@ -1,9 +1,10 @@
 // Mesh work for the 3D paint studio, off the main thread.
 //
-//   weld: triangle soup (STL / STEP) -> indexed mesh with shared vertices.
+//   weld: triangle soup (STL / STEP) -> indexed mesh with shared vertices, with the faces a closed
+//         surface cannot have removed and small holes closed (cleanFaces(), closeHoles()).
 //   bake: stamp a decal (artwork regions, one filament per region) onto the mesh. Every triangle
 //         under the decal is cut along the artwork's outlines, so each piece has one filament and
-//         the mesh stays watertight (no T-junctions, see repair()).
+//         the mesh stays watertight (no T-junctions, see rebuild(); then cleanFaces()).
 //
 // The decal is a planar projection along the surface normal N at its center C: a mesh point p maps
 // to artwork (SVG) coordinates x = cx + (p-C)·U * k, y = cy - (p-C)·V * k. Only triangles facing
@@ -51,12 +52,169 @@ export function weld(soup) {
     }
     idx[i] = v;
   }
-  const tri = [];
+  // Triangles that collapse when their corners are welded are dropped here (cleanFaces() would
+  // too; they are normal in STL files and not worth reporting).
+  const welded = [];
   for (let t = 0; t < n / 3; t++) {
     const a = idx[3 * t], b = idx[3 * t + 1], c = idx[3 * t + 2];
-    if (a !== b && b !== c && c !== a) tri.push(a, b, c);
+    if (a !== b && b !== c && c !== a) welded.push(a, b, c);
   }
-  return { pos: new Float64Array(pos), tri: new Uint32Array(tri) };
+  const clean = cleanFaces(welded);
+  const kept = [];
+  for (let t = 0; t < clean.keep.length; t++) if (clean.keep[t]) kept.push(welded[3 * t], welded[3 * t + 1], welded[3 * t + 2]);
+  const holes = closeHoles(pos, kept);
+  const tri = new Uint32Array(kept.length + holes.tri.length);
+  tri.set(kept);
+  tri.set(holes.tri, kept.length);
+  return {
+    pos: new Float64Array(pos),
+    tri,
+    repaired: { mirrored: clean.mirrored, duplicate: clean.duplicate, holes: holes.closed, open: holes.open },
+  };
+}
+
+// --- Clean-up --------------------------------------------------------------------------------
+
+// Faces a closed surface cannot have, found from their corners alone (no vertex moves):
+//  - a triangle that repeats a corner: it has no area, and its edges only pair with each other;
+//  - a triangle and its mirror image (the same corners, opposite winding): a fin of no thickness.
+//    Its edges are shared by four triangles, which slicers report as non-manifold edges. Clipper
+//    can return a piece whose hole touches its outline along a run of points, and earcut fills
+//    that slit with such a pair; some STL files have them too. Removing both leaves every edge
+//    paired as it was;
+//  - further copies of a triangle with the same winding.
+// tri: vertex indices, 3 per triangle. Returns {keep: 1/0 per triangle, degenerate, mirrored,
+// duplicate} (mirrored counts triangles, two per fin).
+export function cleanFaces(tri) {
+  const n = tri.length / 3;
+  const keep = new Uint8Array(n).fill(1);
+  const faces = new Map();  // corners, smallest first -> {up, down}: the triangles of each winding
+  let degenerate = 0, mirrored = 0, duplicate = 0;
+  for (let t = 0; t < n; t++) {
+    const a = tri[3 * t], b = tri[3 * t + 1], c = tri[3 * t + 2];
+    if (a === b || b === c || c === a) {
+      keep[t] = 0;
+      degenerate++;
+      continue;
+    }
+    // Rotated to start at the smallest corner; the order of the other two is the winding.
+    const [p, q, r] = a < b && a < c ? [a, b, c] : b < c ? [b, c, a] : [c, a, b];
+    const up = q < r;
+    const key = up ? `${p},${q},${r}` : `${p},${r},${q}`;
+    const f = faces.get(key);
+    if (!f) faces.set(key, up ? { up: [t], down: [] } : { up: [], down: [t] });
+    else (up ? f.up : f.down).push(t);
+  }
+  for (const f of faces.values()) {
+    if (f.up.length + f.down.length < 2) continue;
+    const pairs = Math.min(f.up.length, f.down.length);
+    for (let i = 0; i < pairs; i++) keep[f.up[i]] = keep[f.down[i]] = 0;
+    mirrored += 2 * pairs;
+    // Of the copies left over (all with one winding), one stays.
+    const rest = f.up.length > pairs ? f.up : f.down;
+    for (let i = pairs + 1; i < rest.length; i++) keep[rest[i]] = 0;
+    duplicate += Math.max(0, rest.length - pairs - 1);
+  }
+  return { keep, degenerate, mirrored, duplicate };
+}
+
+// Small holes in the model (a missing triangle, a crack left by the CAD export) are closed: a loop
+// of edges with a triangle on one side only gets triangles across it, wound like the surface
+// around it. Bigger openings are left alone: they may be meant, and a flat patch would not follow
+// the surface. Returns {tri: the new triangles, closed, open: loops left open}.
+const MAX_HOLE_EDGES = 64;
+export function closeHoles(pos, tri) {
+  const nv = pos.length / 3;
+  const half = new Map();  // directed edge a -> b (key a * nv + b) -> count
+  for (let t = 0; t < tri.length; t += 3)
+    for (let e = 0; e < 3; e++) {
+      const k = tri[t + e] * nv + tri[t + ((e + 1) % 3)];
+      half.set(k, (half.get(k) || 0) + 1);
+    }
+  // An edge a -> b without a partner: the hole needs b -> a.
+  const next = new Map();  // b -> [a, ...]
+  for (const [k, count] of half) {
+    if (count !== 1) continue;
+    const a = Math.floor(k / nv), b = k - a * nv;
+    if (half.has(b * nv + a)) continue;
+    if (!next.has(b)) next.set(b, []);
+    next.get(b).push(a);
+  }
+  const out = [];
+  let closed = 0, open = 0;
+  for (const [start, outs] of next) {
+    while (outs.length) {
+      const loop = [start];
+      const seen = new Set(loop);
+      let v = outs.pop();
+      let simple = true;
+      while (v !== start && loop.length <= MAX_HOLE_EDGES) {
+        const o = next.get(v);
+        if (!o || !o.length) break;
+        if (seen.has(v)) simple = false;
+        seen.add(v);
+        loop.push(v);
+        v = o.pop();
+      }
+      // Only simple loops (each corner once) are closed: a loop through a corner twice would get
+      // triangles that repeat a corner.
+      if (v !== start || loop.length < 3 || loop.length > MAX_HOLE_EDGES || !simple) {
+        open++;
+        continue;
+      }
+      const faces = fillLoop(pos, loop);
+      if (!faces) {
+        open++;
+        continue;
+      }
+      out.push(...faces);
+      closed++;
+    }
+  }
+  return { tri: out, closed, open };
+}
+
+// Triangles across a loop of vertices, each wound like the loop (so they contain its edges
+// loop[i] -> loop[i + 1]). The loop is laid flat on the plane that fits it best.
+function fillLoop(pos, loop) {
+  const L = loop.length;
+  if (L === 3) return loop.slice();
+  const P = (v, k) => pos[3 * v + k];
+  let nx = 0, ny = 0, nz = 0;  // Newell normal
+  for (let i = 0; i < L; i++) {
+    const p = loop[i], q = loop[(i + 1) % L];
+    nx += (P(p, 1) - P(q, 1)) * (P(p, 2) + P(q, 2));
+    ny += (P(p, 2) - P(q, 2)) * (P(p, 0) + P(q, 0));
+    nz += (P(p, 0) - P(q, 0)) * (P(p, 1) + P(q, 1));
+  }
+  const nl = Math.hypot(nx, ny, nz);
+  if (!nl) return null;
+  (nx /= nl), (ny /= nl), (nz /= nl);
+  // u perpendicular to n (crossed with the axis n is least along), w = n × u.
+  const ax = Math.abs(nx), ay = Math.abs(ny), az = Math.abs(nz);
+  const [ex, ey, ez] = ax <= ay && ax <= az ? [1, 0, 0] : ay <= az ? [0, 1, 0] : [0, 0, 1];
+  let ux = ny * ez - nz * ey, uy = nz * ex - nx * ez, uz = nx * ey - ny * ex;
+  const ul = Math.hypot(ux, uy, uz);
+  (ux /= ul), (uy /= ul), (uz /= ul);
+  const wx = ny * uz - nz * uy, wy = nz * ux - nx * uz, wz = nx * uy - ny * ux;
+  const flat = loop.map((v) => new Vector2(
+    P(v, 0) * ux + P(v, 1) * uy + P(v, 2) * uz,
+    P(v, 0) * wx + P(v, 1) * wy + P(v, 2) * wz,
+  ));
+  const faces = ShapeUtils.triangulateShape(flat, []);
+  if (faces.length !== L - 2) return null;  // not a polygon earcut could fill completely
+  // Earcut may wind its triangles the other way than the loop runs.
+  let loopArea = 0, faceArea = 0;
+  for (let i = 0; i < L; i++) {
+    const p = flat[i], q = flat[(i + 1) % L];
+    loopArea += p.x * q.y - q.x * p.y;
+  }
+  for (const [a, b, c] of faces)
+    faceArea += (flat[b].x - flat[a].x) * (flat[c].y - flat[a].y) - (flat[c].x - flat[a].x) * (flat[b].y - flat[a].y);
+  const flip = Math.sign(faceArea) !== Math.sign(loopArea);
+  const out = [];
+  for (const [a, b, c] of faces) out.push(loop[a], ...(flip ? [loop[c], loop[b]] : [loop[b], loop[c]]));
+  return out;
 }
 
 // --- Artwork regions ---------------------------------------------------------------------------
@@ -501,15 +659,30 @@ export function bake({ pos, tri, fil, decal, art }) {
     newTris += tris.length;
   }
 
+  // Degenerate pieces can still fold the surface (a fin of two mirrored triangles, a triangle
+  // repeating a corner): they have no area, so removing them changes nothing that prints.
+  const clean = cleanFaces(outTri);
+  const kept = clean.keep.reduce((s, k) => s + k, 0);
+  const finalTri = new Uint32Array(3 * kept), finalFil = new Uint8Array(kept), finalSrc = new Uint32Array(kept);
+  for (let t = 0, o = 0; t < clean.keep.length; t++) {
+    if (!clean.keep[t]) continue;
+    finalTri.set(outTri.slice(3 * t, 3 * t + 3), 3 * o);
+    finalFil[o] = outF[t];
+    finalSrc[o++] = outSrc[t];
+  }
+
   const allPos = new Float64Array(pos.length + newPos.length);
   allPos.set(pos);
   allPos.set(newPos, pos.length);
   return {
     pos: allPos,
-    tri: Uint32Array.from(outTri),
-    fil: Uint8Array.from(outF),
-    src: Uint32Array.from(outSrc),
-    stats: { candidates, split: split.size, rebuilt: affected.size, newTris, ms: Math.round(performance.now() - t0), debug },
+    tri: finalTri,
+    fil: finalFil,
+    src: finalSrc,
+    stats: {
+      candidates, split: split.size, rebuilt: affected.size, newTris, ms: Math.round(performance.now() - t0), debug,
+      removed: { degenerate: clean.degenerate, mirrored: clean.mirrored, duplicate: clean.duplicate },
+    },
   };
 }
 

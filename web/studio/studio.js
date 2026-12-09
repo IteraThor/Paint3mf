@@ -307,7 +307,7 @@ async function loadModel(file) {
     else soup = await readStep(buffer);
     if (!soup.length) throw new Error("The file has no triangles.");
     busy("Preparing mesh…");
-    const { pos, tri } = await call({ type: "weld", positions: soup }, [soup.buffer]);
+    const { pos, tri, repaired } = await call({ type: "weld", positions: soup }, [soup.buffer]);
     // On the plate: centered in X/Y, bottom at Z = 0.
     const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
     for (let i = 0; i < pos.length; i++) {
@@ -334,6 +334,13 @@ async function loadModel(file) {
     fitCamera();
     syncSliderRanges();
     refresh();
+    // Defects of the file itself, which the slicer would report as non-manifold or open edges.
+    const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+    const fixed = [];
+    if (repaired.mirrored + repaired.duplicate) fixed.push(`removed ${plural(repaired.mirrored + repaired.duplicate, "overlapping face")}`);
+    if (repaired.holes) fixed.push(`closed ${plural(repaired.holes, "small hole")}`);
+    if (fixed.length) toast(`Repaired the model: ${fixed.join(", ")}.`);
+    if (repaired.open) toast(`The model has ${plural(repaired.open, "hole")} that could not be closed: the slicer may report open edges.`, { error: true });
     const waiting = pendingPlace && byId(pendingPlace);
     pendingPlace = null;
     if (waiting) placeItem(waiting);
