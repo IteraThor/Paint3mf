@@ -253,7 +253,7 @@ function showHint() {
   const el = $("studiostatus");
   el.classList.remove("error");
   el.textContent = !mesh ? ""
-    : !library.length && !pendingTiles ? "Add artwork to the library (step 2). Images are vectorized for you."
+    : !library.length && !pendingTiles ? "Add artwork: use Add to Paint 3D in Vectorize, or drop images or SVGs here."
     : !placements.length ? "Drag artwork from the library onto the model, or double-click it."
     : selected() ? "Drag to move it. Shift+scroll: size, Alt+scroll: turn, Del: remove."
     : "Click artwork on the model to change it. Export when it looks right.";
@@ -415,6 +415,7 @@ export function addArtwork({ name, svg, source = null, rev = 0 }, { place = fals
   persist(item);
   if (link) vector.link(item.id);
   selectedItemId = item.id;
+  flashTile(item.id);
   refresh();
   if (place) {
     if (mesh) placeItem(item, { at });
@@ -464,6 +465,14 @@ function selectItem(id) {
   renderLibrary();
 }
 
+// A tile that just arrived (or was just used) glows for a moment so the eye finds it. The library
+// is redrawn often; the animation goes on where it was (negative delay) instead of restarting.
+const FLASH_MS = 1400;
+let flash = { id: null, at: 0 };
+function flashTile(id) {
+  flash = { id, at: performance.now() };
+}
+
 // Placeholder tiles while images are being vectorized for the library; text: the first one's.
 let pendingText = "";
 export function setPending(n, text = "Vectorizing…") {
@@ -489,6 +498,11 @@ function renderLibrary() {
     b.innerHTML = `<span class="thumb checker"><img alt="" draggable="false"></span><span class="tname"></span>${uses ? `<span class="uses" title="On the model ${uses}×">${uses}</span>` : ""}`;
     b.querySelector("img").src = item.thumbUrl;
     b.querySelector(".tname").textContent = item.name;
+    const since = performance.now() - flash.at;
+    if (item.id === flash.id && since < FLASH_MS) {
+      b.classList.add("flash");
+      b.style.animationDelay = `${-since}ms`;
+    }
     b.addEventListener("click", () => selectItem(item.id));
     b.addEventListener("dblclick", () => placeItem(item));
     b.addEventListener("pointerdown", (e) => startTileDrag(e, item));
@@ -665,8 +679,8 @@ function renderFilaments() {
   $("filcount").textContent = `${list.length} in use`;
   $("amsnote").hidden = list.length <= AMS_SLOTS;
   $("amsnote").textContent = list.length > MAX_FILAMENTS
-    ? `${list.length} filaments: the slicer takes at most ${MAX_FILAMENTS}. Send some artwork colors to an existing filament (step 2).`
-    : `More than ${AMS_SLOTS} filaments: one AMS holds ${AMS_SLOTS}. To use fewer, send some artwork colors to an existing filament (step 2).`;
+    ? `${list.length} filaments: the slicer takes at most ${MAX_FILAMENTS}. Select an artwork in the library and send some of its colors to an existing filament.`
+    : `More than ${AMS_SLOTS} filaments: one AMS holds ${AMS_SLOTS}. To use fewer, select an artwork in the library and send some of its colors to an existing filament.`;
 }
 
 // --- Placements ------------------------------------------------------------------------------
@@ -841,9 +855,11 @@ function placementAt(hit) {
 
 // Puts an artwork on the model: at the client point `at` when that is on the model, else where
 // the view looks. Returns the placement.
+const NO_MODEL = "Open a model first: drop an STL or STEP file on the 3D view.";
+
 export function placeItem(item, { at = null } = {}) {
   if (!mesh) {
-    toast("Open a model first (step 1).", { error: true });
+    toast(NO_MODEL, { error: true });
     return null;
   }
   const hit = (at && pickClient(at.x, at.y)) || viewHit();
@@ -1052,30 +1068,14 @@ function changed(p) {
   if (row) row.querySelector(".size").textContent = `${fmt(p.size)} mm`;
 }
 
-// Step markers: done steps get a check, the next step to do is highlighted.
-function updateSteps() {
-  const steps = [
-    ["step-model", !!mesh],
-    ["step-lib", library.length > 0],
-    ["step-place", placements.length > 0],
-  ];
-  const current = steps.find(([, done]) => !done)?.[0];
-  for (const [id, done] of steps) {
-    const block = $(id);
-    block.querySelector(".stepnum").classList.toggle("done", done);
-    block.querySelector(".stepnum").classList.toggle("active", id === current);
-    block.classList.toggle("current", id === current);
-  }
-  $("step-place").classList.toggle("waiting", !mesh);
-}
-
 function updateButtons() {
   $("undo3d").disabled = !undoStack.length;
   $("redo3d").disabled = !redoStack.length;
   $("export3mf").disabled = !mesh;
   $("libplace").disabled = !mesh;
   viewport.classList.toggle("empty", !mesh);
-  updateSteps();
+  // Without a model the drop box in the view is the way to open one (no header buttons).
+  $("studio").classList.toggle("empty", !mesh);
 }
 
 // Everything after a change to the placements or the library.
@@ -1221,7 +1221,7 @@ function endTileDrag(e) {
   }
   const overViewport = d.started && viewport.contains(document.elementFromPoint(e.clientX, e.clientY));
   stopTileDrag();
-  if (overViewport) toast(mesh ? "Let go over the model to place it there." : "Open a model first (step 1).", { error: !mesh });
+  if (overViewport) toast(mesh ? "Let go over the model to place it there." : NO_MODEL, { error: !mesh });
 }
 function cancelTileDrag() {
   dropPreview();
@@ -1327,8 +1327,9 @@ $("export3mf").addEventListener("click", exportModel);
 
 // --- Keyboard ------------------------------------------------------------------------------
 
+// Only while Paint 3D is the active area (the one last clicked; app.js sets body[data-area]).
 document.addEventListener("keydown", (e) => {
-  if ($("studio").hidden || e.defaultPrevented || typing(e) || $("help").open) return;
+  if (document.body.dataset.area !== "paint" || e.defaultPrevented || typing(e) || $("help").open) return;
   const k = e.key;
   if (tileDrag) {
     if (k === "Escape") cancelTileDrag();
@@ -1383,26 +1384,22 @@ $("modelfile").addEventListener("change", () => {
 
 // api: {getSvg() => Promise<{svg, name, rev, source} | null>, revision() => number (0 = no
 // result), linkedId() / link(id): the library item the vectorizer is editing, edit(item): open it
-// in Vectorize, addFiles(files): add images / SVGs to the library}.
+// in Vectorize, addFiles(files): add images / SVGs to the library}. Both are on the page at once:
+// app.js calls syncLinked() after each edit there.
 export function connect(api) {
   vector = api;
   refresh();
 }
 
-// The library item being edited in Vectorize takes the latest result.
+// The library item being edited in Vectorize takes the latest result. Called by app.js shortly
+// after every change there, so the model shows the edits while you make them.
 export async function syncLinked() {
   const item = byId(vector.linkedId());
   const rev = vector.revision();
   if (!item || !rev || rev === item.rev) return;
   const got = await vector.getSvg();
-  if (got) updateItem(item, got);
-}
-
-// Paint 3D became visible. sync: bring the artwork being edited in Vectorize up to date.
-export async function shown({ sync = true } = {}) {
-  requestRender();
-  if (sync) await syncLinked();
-  refresh();
+  // The link may have moved to another image while the SVG was being written.
+  if (got && vector.linkedId() === item.id && byId(item.id)) updateItem(item, got);
 }
 
 // "Add to Paint 3D" in Vectorize: the vectorized image goes into the library (or updates its
@@ -1410,16 +1407,24 @@ export async function shown({ sync = true } = {}) {
 export async function useVectorized() {
   const got = await vector.getSvg();
   if (!got) return;
-  const item = byId(vector.linkedId());
+  let item = byId(vector.linkedId());
   if (item) {
     if (got.rev !== item.rev) updateItem(item, got);
     selectedItemId = item.id;
-    if (!placements.some((p) => p.itemId === item.id)) {
-      if (mesh) placeItem(item);
-      else pendingPlace = item.id;
+    const placed = placements.findLast((p) => p.itemId === item.id);
+    if (placed) {
+      // Already there: select it rather than stacking a copy on top.
+      selectedId = placed.id;
+      refresh();
+      toast("Already on the model. Edits in Vectorize update it.", { action: "Add another", onAction: () => placeItem(item) });
+      return;
     }
+    if (mesh) placeItem(item);
+    else pendingPlace = item.id;
+    flashTile(item.id);
     refresh();
-  } else addArtwork(got, { place: true, link: true });
+  } else item = addArtwork(got, { place: true, link: true });
+  if (item && !mesh) toast("Added to the library. It goes on the model as soon as you open one.");
 }
 
 // The item's artwork matches vectorizer revision rev (it was just opened there again).

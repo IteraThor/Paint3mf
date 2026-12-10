@@ -17,6 +17,8 @@ const work = $("work");
 const panes = $("panes");
 const result = $("result");
 const downloadBtn = $("download");
+// The two areas of the page: 1. Vectorize and 2. Paint 3D.
+const areas = { vector: $("vectorize"), paint: $("studio") };
 
 let worker = null;
 let jobId = 0;
@@ -88,7 +90,7 @@ function onWorkerMessage(event) {
       const w = waiter;
       waiter = null;
       w(true);
-    } else if (paintMode && studio) studio.shown();
+    }
   } else if (msg.type === "error") {
     converting = false;
     restoring = null;
@@ -139,13 +141,11 @@ function updateSizeNote(pixels) {
   }
 }
 
-// Shows the Vectorize work area, or (in Paint 3D) makes sure it is there when the user goes back.
+// Shows the Vectorize work area (in place of the upload box).
 function showWork() {
-  if (paintMode) workShown = true;
-  else {
-    drop.hidden = true;
-    work.hidden = false;
-  }
+  drop.hidden = true;
+  work.hidden = false;
+  areas.vector.classList.remove("empty");
 }
 
 // A new image file: show it and convert it. link: the library item it is (see linkedItemId).
@@ -233,10 +233,6 @@ $("browse").addEventListener("click", (e) => {
   e.stopPropagation();
   fileInput.click();
 });
-$("gopaint").addEventListener("click", (e) => {
-  e.stopPropagation();
-  setMode(true);
-});
 drop.addEventListener("click", (e) => {
   if (e.target.closest("button")) return;
   fileInput.click();
@@ -251,33 +247,110 @@ drop.addEventListener("keydown", (e) => {
 fileInput.addEventListener("change", () => {
   const files = [...fileInput.files];
   fileInput.value = "";
-  if (files.length) openFiles(files);
+  if (files.length) openFiles(files, { area: "vector" });
 });
 $("another").addEventListener("click", () => fileInput.click());
 
+// --- The two areas ---------------------------------------------------------------------------
+//
+// Both are on the page at once. The one clicked last is "active": keyboard shortcuts, paste and
+// Ctrl+S / Ctrl+O go to it, and it has the orange outline.
+
+let area = "vector";
+
+function setArea(name) {
+  if (name === area) return;
+  area = name;
+  for (const [key, el] of Object.entries(areas)) el.classList.toggle("active", key === name);
+  document.body.dataset.area = name;  // read by studio.js for its keys
+  toggleMenu(false);
+}
+for (const [name, el] of Object.entries(areas)) {
+  el.addEventListener("pointerdown", () => setArea(name), true);
+  el.addEventListener("focusin", () => setArea(name));
+}
+
+// Makes an area active and, when the areas are stacked (narrow window), scrolls it into view.
+function showArea(name) {
+  setArea(name);
+  const r = areas[name].getBoundingClientRect();
+  if (r.top < -1 || r.top > innerHeight * 0.5) areas[name].scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+// The area under a client point (files dropped outside both go to the active one).
+function areaAt(x, y) {
+  const el = document.elementFromPoint(x, y);
+  return el?.closest("#studio") ? "paint" : el?.closest("#vectorize") ? "vector" : area;
+}
+
+// Splitter between the areas: drag to give one more room, double-click to reset.
+const desk = $("desk");
+const splitter = $("splitter");
+function setSplit(f, save = false) {
+  f = Math.min(0.7, Math.max(0.3, Number.isFinite(f) ? f : 0.5));
+  desk.style.setProperty("--left", `${f}fr`);
+  desk.style.setProperty("--right", `${1 - f}fr`);
+  splitter.setAttribute("aria-valuenow", String(Math.round(f * 100)));
+  if (save) prefs.set("split", f.toFixed(3));
+  return f;
+}
+let split = setSplit(Number(prefs.get("split", 0.5)));
+splitter.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  splitter.setPointerCapture(e.pointerId);
+  splitter.classList.add("dragging");
+  document.body.classList.add("splitting");
+  const left = areas.vector.getBoundingClientRect().left;
+  const total = areas.paint.getBoundingClientRect().right - left - splitter.offsetWidth;
+  const move = (ev) => (split = setSplit((ev.clientX - left - splitter.offsetWidth / 2) / total));
+  const up = () => {
+    splitter.removeEventListener("pointermove", move);
+    splitter.removeEventListener("pointerup", up);
+    splitter.removeEventListener("pointercancel", up);
+    splitter.classList.remove("dragging");
+    document.body.classList.remove("splitting");
+    setSplit(split, true);
+  };
+  splitter.addEventListener("pointermove", move);
+  splitter.addEventListener("pointerup", up);
+  splitter.addEventListener("pointercancel", up);
+});
+splitter.addEventListener("dblclick", () => (split = setSplit(0.5, true)));
+splitter.addEventListener("keydown", (e) => {
+  const step = { ArrowLeft: -0.02, ArrowRight: 0.02 }[e.key];
+  if (!step) return;
+  e.preventDefault();
+  e.stopPropagation();
+  split = setSplit(split + step, true);
+});
+
 // --- Opening files: drop anywhere, paste, Ctrl+O --------------------------------------------
 //
-// One image in Vectorize is vectorized there. STL / STEP models go to Paint 3D, and so does
-// artwork dropped in Paint 3D, several images at once or images together with a model: images are
+// One image for Vectorize is vectorized there. STL / STEP models go to Paint 3D, and so does
+// artwork meant for Paint 3D, several images at once or images together with a model: images are
 // vectorized one after another (background left out) and added to the library with the SVGs.
 
 const kindOf = (f) =>
   /\.(stl|step|stp)$/i.test(f.name) ? "model" : /\.svg$/i.test(f.name) || f.type === "image/svg+xml" ? "svg" : isImage(f) ? "image" : null;
 
 // at: the client point the files were dropped at (artwork dropped on the model goes there).
-async function openFiles(files, { at = null } = {}) {
+// target: the area they are meant for.
+async function openFiles(files, { at = null, area: target = area } = {}) {
   const model = files.find((f) => kindOf(f) === "model");
   const art = files.filter((f) => kindOf(f) === "svg" || kindOf(f) === "image");
   if (!model && !art.length) {
     toast("This file type can't be opened here. Use an image, an SVG, or an STL or STEP model.", { error: true });
     return;
   }
-  if (!model && !paintMode && art.length === 1 && kindOf(art[0]) === "image") {
+  if (!model && target === "vector" && art.length === 1 && kindOf(art[0]) === "image") {
     cancelQueue();
+    showArea("vector");
     handleFile(art[0]);
     return;
   }
-  if (!(await setMode(true))) return;
+  if (!(await loadStudio())) return;
+  showArea("paint");
   // One artwork goes on the model as well (once the model is open, when it comes with one).
   if (art.length) addToLibrary(art, { place: art.length === 1, at: model ? null : at });
   if (model) await studio.loadModelFile(model);
@@ -292,7 +365,14 @@ let waiter = null;  // resolves with true / false when the conversion for the qu
 function setLink(id) {
   linkedItemId = id;
   $("libbadge").hidden = !id;
-  $("to3dlabel").textContent = id ? "Back to Paint 3D" : "Add to Paint 3D";
+}
+
+// The library item being edited here follows the edits (shortly after each one), so the model in
+// Paint 3D shows them right away.
+let syncTimer = 0;
+function scheduleSync() {
+  clearTimeout(syncTimer);
+  if (linkedItemId && studio) syncTimer = setTimeout(() => studio.syncLinked(), 250);
 }
 
 // Edits in Vectorize that would be lost by opening another image there.
@@ -363,14 +443,14 @@ async function editItem(item) {
   const s = item.source;
   if (!s) return;
   if (linkedItemId === item.id && currentSvg) {
-    setMode(false);
+    showArea("vector");
     return;
   }
   if (unsavedEdits() && !confirm("The image in Vectorize has edits that are not in the library. Open this one instead?")) return;
   cancelQueue();
   colorsChoice = s.colors;
   showColorsChoice();
-  await setMode(false);
+  showArea("vector");
   restoring = { itemId: item.id, orig: s.orig, removed: s.removed, color: s.color };
   handleFile(new File([s.blob], s.name, { type: s.type }), { maxPixels: s.maxPixels, link: item.id });
 }
@@ -392,30 +472,38 @@ function restoreEdits() {
   studio?.setItemRev(r.itemId, vectorRev);
 }
 
+// Files dragged over the window: both areas show what a drop there does, the one under the
+// pointer is highlighted.
 let dragDepth = 0;
 const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
+function showDropTargets(on, x, y) {
+  document.body.classList.toggle("filedrag", on);
+  const over = on ? areaAt(x, y) : null;
+  for (const [key, el] of Object.entries(areas)) el.classList.toggle("droptarget", key === over);
+}
 window.addEventListener("dragenter", (e) => {
   if (!hasFiles(e)) return;
   e.preventDefault();
   dragDepth++;
-  $("dropzone").hidden = false;
+  showDropTargets(true, e.clientX, e.clientY);
 });
 window.addEventListener("dragover", (e) => {
   if (!hasFiles(e)) return;
   e.preventDefault();
   e.dataTransfer.dropEffect = "copy";
+  showDropTargets(true, e.clientX, e.clientY);
 });
 window.addEventListener("dragleave", (e) => {
   if (!hasFiles(e)) return;
   dragDepth = Math.max(0, dragDepth - 1);
-  if (!dragDepth) $("dropzone").hidden = true;
+  if (!dragDepth) showDropTargets(false);
 });
 window.addEventListener("drop", (e) => {
   if (!hasFiles(e)) return;
   e.preventDefault();
   dragDepth = 0;
-  $("dropzone").hidden = true;
-  openFiles([...e.dataTransfer.files], { at: { x: e.clientX, y: e.clientY } });
+  showDropTargets(false);
+  openFiles([...e.dataTransfer.files], { at: { x: e.clientX, y: e.clientY }, area: areaAt(e.clientX, e.clientY) });
 });
 
 document.addEventListener("paste", (e) => {
@@ -432,7 +520,11 @@ document.addEventListener("paste", (e) => {
   const text = e.clipboardData?.getData("text/plain") || "";
   if (/^\s*(<\?xml[^>]*>\s*)?(<!--[\s\S]*?-->\s*)*(<!DOCTYPE[^>]*>\s*)?<svg[\s>]/i.test(text)) {
     e.preventDefault();
-    setMode(true).then((ok) => ok && studio.addArtwork({ name: "pasted.svg", svg: text }, { place: true }));
+    loadStudio().then((ok) => {
+      if (!ok) return;
+      showArea("paint");
+      studio.addArtwork({ name: "pasted.svg", svg: text }, { place: true });
+    });
   }
 });
 
@@ -566,11 +658,10 @@ $("downloadpng").addEventListener("click", () => {
   downloadPng();
 });
 
-// --- Paint 3D mode (studio/studio.js, loaded on first use) ----------------------------------------
+// --- Paint 3D (studio/studio.js) ----------------------------------------------------------------
 
 let studio = null;
-let paintMode = false;
-let workShown = false;
+let studioLoading = null;
 
 // The vectorized image for Paint 3D: the SVG with the edits applied, and what is needed to open it
 // in Vectorize again (the image, settings and edits).
@@ -585,64 +676,44 @@ async function svgForStudio() {
   return { svg, name: `${currentName}.svg`, rev, source };
 }
 
-async function loadStudio() {
-  if (studio) return studio;
-  try {
-    const mod = await import("./studio/studio.js");
-    mod.connect({
-      getSvg: svgForStudio,
-      revision: () => (currentSvg && edits && !converting ? vectorRev : 0),
-      linkedId: () => linkedItemId,
-      link: setLink,
-      edit: editItem,
-      addFiles: (files) => addToLibrary(files),
+// Loaded when the page opens (the 3D view is part of it). Resolves to null when it could not be
+// loaded (e.g. no WebGL).
+function loadStudio() {
+  studioLoading ??= import("./studio/studio.js")
+    .then((mod) => {
+      mod.connect({
+        getSvg: svgForStudio,
+        revision: () => (currentSvg && edits && !converting ? vectorRev : 0),
+        linkedId: () => linkedItemId,
+        link: setLink,
+        edit: editItem,
+        addFiles: (files) => addToLibrary(files),
+      });
+      studio = mod;
+      return mod;
+    })
+    .catch((err) => {
+      console.error(err);
+      toast(`The 3D painter could not be loaded: ${err.message}`, { error: true });
+      const title = $("viewdrop").querySelector(".vd-title");
+      title.textContent = `Paint 3D could not be loaded: ${err.message}`;
+      $("viewdrop").disabled = true;
+      studioLoading = null;  // the next use tries again
+      return null;
     });
-    studio = mod;
-  } catch (err) {
-    console.error(err);
-    toast(`The 3D painter could not be loaded: ${err.message}`, { error: true });
-  }
-  return studio;
+  return studioLoading;
 }
 
-// Returns false when Paint 3D could not be loaded.
-async function setMode(paint) {
-  if (paint && !(await loadStudio())) return false;
-  if (paint !== paintMode) {
-    paintMode = paint;
-    $("mode-vector").classList.toggle("on", !paint);
-    $("mode-paint").classList.toggle("on", paint);
-    $("mode-vector").setAttribute("aria-selected", String(!paint));
-    $("mode-paint").setAttribute("aria-selected", String(paint));
-    document.body.classList.toggle("paint-mode", paint);
-    $("studio").hidden = !paint;
-    toggleMenu(false);
-    // The Vectorize view comes back as it was (upload box or result).
-    if (paint) {
-      workShown = !work.hidden;
-      drop.hidden = work.hidden = true;
-    } else {
-      work.hidden = !workShown;
-      drop.hidden = workShown;
-    }
-    prefs.set("mode", paint ? "paint" : "vector");
-  }
-  if (paint) await studio.shown();
-  return true;
-}
-$("mode-vector").addEventListener("click", () => setMode(false));
-$("mode-paint").addEventListener("click", () => setMode(true));
 $("to3d").addEventListener("click", async () => {
   const bg = findBackground();
-  if (!(await setMode(true))) return;
+  if (!(await loadStudio())) return;
+  clearTimeout(syncTimer);
+  showArea("paint");
   await studio.useVectorized();
   if (bg?.changes.length)
     toast("The artwork still has its background, so it will be painted as a rectangle.", {
       action: "Remove background",
-      onAction: () => {
-        removeBackground();
-        studio?.syncLinked();
-      },
+      onAction: () => removeBackground(),  // the library artwork follows (scheduleSync)
     });
 });
 
@@ -735,6 +806,7 @@ function refresh() {
   $("resetedits").disabled = !hasEdits();
   renderPalette();
   updateHint();
+  scheduleSync();
 }
 
 // The preview keeps one <path> per shape so shapes stay clickable. To hide the seams between
@@ -885,8 +957,8 @@ $("resetedits").addEventListener("click", () => {
 // hole of an "O", a white highlight) stay, since they may be part of the design; the toast offers
 // to remove them too.
 
-// Shape geometry (getBBox) needs the result laid out; in Paint 3D the Vectorize view is hidden, so
-// lay it out invisibly for the measurement.
+// Shape geometry (getBBox) needs the result laid out; while the work area is hidden (images
+// vectorized for the library before the first one is shown), lay it out invisibly.
 function measured(fn) {
   if (!work.hidden) return fn();
   const { visibility, position, inset } = work.style;
@@ -1085,11 +1157,11 @@ document.addEventListener("keydown", (e) => {
   }
   if (mod && k === "o" && !e.shiftKey) {
     e.preventDefault();
-    if (paintMode) $("modelfile").click();
+    if (area === "paint" && studio) $("modelfile").click();
     else fileInput.click();
     return;
   }
-  if (paintMode) return;  // Paint 3D has its own keys (studio.js)
+  if (area === "paint") return;  // Paint 3D has its own keys (studio.js)
   if (mod) {
     if (k === "z" && !e.shiftKey) undo();
     else if (k === "y" || (k === "z" && e.shiftKey)) redo();
@@ -1228,16 +1300,23 @@ result.addEventListener("click", (e) => {
   }
 }, true);
 
-window.addEventListener("resize", () => {
+// The panes change size with the window, the splitter and the view buttons.
+new ResizeObserver(() => {
   const c = canvases.find((k) => contentOf(k));
   if (c) clampView(contentOf(c));
   applyView();
-});
+}).observe(panes);
 
 // A new image starts unzoomed.
 $("original").addEventListener("load", resetView);
 
+// Settings sections remember whether they are open.
+for (const sec of document.querySelectorAll("details.sec[data-sec]")) {
+  const key = `open.${sec.dataset.sec}`;
+  if (prefs.get(key, "1") === "0") sec.open = false;
+  sec.addEventListener("toggle", () => prefs.set(key, sec.open ? "1" : "0"));
+}
+
 startWorker();
 setView(prefs.get("view", "side"));
-// Come back to the step the user was on (Paint 3D loads its 3D code only then).
-if (prefs.get("mode", "vector") === "paint") setMode(true);
+loadStudio();
