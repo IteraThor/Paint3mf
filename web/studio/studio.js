@@ -1875,6 +1875,29 @@ export function setAreas(list, current = list[0]) {
   refresh();
 }
 
+// Boxes drawn next to the model to show what sits around it (not part of the model, not
+// exported, not clickable): [{x, y, z, w, d, h, angle}] in mm, centered on (x, y, z), w along
+// the ring, d outward, turned angle degrees clockwise from +Y.
+const guides = new THREE.Group();
+scene.add(guides);
+const guideFill = new THREE.MeshBasicMaterial({ color: 0xd63cd6, transparent: true, opacity: 0.25, depthWrite: false });
+const guideEdge = new THREE.LineBasicMaterial({ color: 0xd63cd6 });
+export function setGuides(list) {
+  for (const c of guides.children) c.geometry.dispose();
+  guides.clear();
+  for (const g of list) {
+    const box = new THREE.BoxGeometry(g.w, g.d, g.h);
+    const fill = new THREE.Mesh(box, guideFill);
+    const edge = new THREE.LineSegments(new THREE.EdgesGeometry(box), guideEdge);
+    for (const o of [fill, edge]) {
+      o.position.set(g.x, g.y, g.z);
+      o.rotation.z = -THREE.MathUtils.degToRad(g.angle);
+      guides.add(o);
+    }
+  }
+  requestRender();
+}
+
 // The textures for the current area: [{key, name, group, svg, thumb}] (shown under a heading per
 // group, in order), replacing the ones before (and
 // taking those off the model). A texture keeps its color choices while the page is open.

@@ -30,6 +30,7 @@ export async function start(studio) {
     localStorage.setItem("it2.model", m.id);
     areaSel.replaceChildren(...m.areas.map((a) => new Option(a.name, a.id)));
     areaSel.hidden = m.areas.length < 2;
+    studio.setGuides(armBoxes(m.cameraArms));
     useArea(m.areas[0]);
   }
   function useArea(area) {
@@ -39,6 +40,16 @@ export async function start(studio) {
   modelSel.addEventListener("change", () => open(modelSel.value));
   areaSel.addEventListener("change", () => useArea(model.areas.find((a) => a.id === areaSel.value)));
   await open(modelSel.value);
+}
+
+// Thin boxes on the floor, from the outer wall outward, one per camera arm.
+function armBoxes(arms) {
+  if (!arms) return [];
+  const h = 1, mid = arms.r + arms.d / 2;
+  return arms.angles.map((a) => {
+    const t = (a * Math.PI) / 180;
+    return { x: mid * Math.sin(t), y: mid * Math.cos(t), z: h / 2, w: arms.w, d: arms.d, h, angle: a };
+  });
 }
 
 function texturesFor(area) {
