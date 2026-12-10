@@ -464,6 +464,38 @@ body.filedrag #studio.area::before { top: 76px; transform: translateX(-50%); }
 }
 .viewkeys b { color: var(--ink); font-weight: 600; }
 .viewport.empty .viewkeys { display: none; }
+
+/* Handles on the selected artwork: corners resize, the round one rotates, plus a small toolbar. */
+.gizmo { position: absolute; inset: 0; pointer-events: none; z-index: 1; }
+.gizmo[hidden] { display: none; }
+.gz-stem { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.gz-stem line { stroke: var(--accent); stroke-width: 1.5; }
+.gz-h {
+  position: absolute; left: 0; top: 0; width: 12px; height: 12px; margin: -6px 0 0 -6px; border-radius: 3px;
+  background: var(--surface); border: 2px solid var(--accent); box-shadow: 0 1px 4px rgb(0 0 0 / 0.3);
+  pointer-events: auto; touch-action: none;
+}
+.gz-h::before { content: ""; position: absolute; inset: -7px; }  /* a larger target than it looks */
+.gz-h:hover, .gz-h.active { background: var(--accent); }
+.gz-h[hidden] { display: none; }
+.gz-rot { width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%; cursor: grab; }
+.gz-rot.active { cursor: grabbing; }
+.gz-bar {
+  position: absolute; left: 0; top: 0; display: flex; align-items: center; gap: 1px; padding: 3px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 9px; box-shadow: var(--shadow);
+  pointer-events: auto; white-space: nowrap;
+}
+.gizmo.dragging .gz-bar { pointer-events: none; }
+.gz-read { font-size: 12px; color: var(--muted); padding: 0 7px 0 6px; font-variant-numeric: tabular-nums; }
+.gz-bar button {
+  display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 6px;
+  background: none; color: var(--ink); cursor: pointer;
+}
+.gz-bar button:hover { background: color-mix(in srgb, var(--ink) 8%, var(--surface)); }
+.gz-bar button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.gz-bar button[aria-pressed="true"] { color: var(--accent); background: color-mix(in srgb, var(--accent) 13%, var(--surface)); }
+.gz-bar button.danger:hover { color: var(--danger); }
+.gz-bar svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 @container (max-width: 560px) { .viewkeys span:nth-child(n + 4) { display: none; } }
 
 /* Library */

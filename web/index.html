@@ -217,6 +217,28 @@
               <span class="vd-title"><strong>Drop an STL or STEP file here</strong> or click to open one</span>
               <span class="hint">Then drag artwork from the library onto it.</span>
             </button>
+            <!-- Handles on the selected artwork (studio.js places them over the 3D view). -->
+            <div id="gizmo" class="gizmo" hidden>
+              <svg class="gz-stem" aria-hidden="true"><line id="gzstem"/></svg>
+              <div class="gz-h gz-corner" data-sx="-1" data-sy="1" title="Drag to resize"></div>
+              <div class="gz-h gz-corner" data-sx="1" data-sy="1" title="Drag to resize"></div>
+              <div class="gz-h gz-corner" data-sx="1" data-sy="-1" title="Drag to resize"></div>
+              <div class="gz-h gz-corner" data-sx="-1" data-sy="-1" title="Drag to resize"></div>
+              <div id="gzrot" class="gz-h gz-rot" title="Drag to rotate (Shift: 15° steps). Double-click: upright"></div>
+              <div id="gzbar" class="gz-bar" role="toolbar" aria-label="Selected artwork">
+                <span id="gzread" class="gz-read"></span>
+                <button id="gzmirror" type="button" title="Mirror (M)" aria-label="Mirror" aria-pressed="false">
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5v15" stroke-dasharray="1.5 2"/><path d="M7.5 5.5 2.5 14.5h5zM12.5 5.5l5 9h-5z"/></svg></button>
+                <button id="gzwrap" type="button" title="Wrap around edges (W)" aria-label="Wrap around edges" aria-pressed="false">
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 5.5C4 4.1 6.7 3 10 3s6 1.1 6 2.5v9c0 1.4-2.7 2.5-6 2.5s-6-1.1-6-2.5z"/><path d="M4 8.5c0 1.4 2.7 2.5 6 2.5s6-1.1 6-2.5M4 12c0 1.4 2.7 2.5 6 2.5s6-1.1 6-2.5"/></svg></button>
+                <button id="gzface" type="button" title="Face camera: project straight along the view (C)" aria-label="Face camera">
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 6.5h3l1.5-2h6l1.5 2h3v9h-15z"/><circle cx="10" cy="11" r="2.8"/></svg></button>
+                <button id="gzdupe" type="button" title="Duplicate (Ctrl+D)" aria-label="Duplicate">
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5"/><path d="M13 4.5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h.5"/></svg></button>
+                <button id="gzdel" type="button" class="danger" title="Remove from the model (Del)" aria-label="Remove from the model">
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 5.5h13M8 5.5V3.5h4v2M5.5 5.5l.8 11h7.4l.8-11"/></svg></button>
+              </div>
+            </div>
             <div id="busy" class="busy" hidden><span class="spinner"></span><span id="busytext"></span></div>
             <p id="studiostatus" class="studiostatus" role="status" aria-live="polite"></p>
             <div class="viewkeys" aria-hidden="true">

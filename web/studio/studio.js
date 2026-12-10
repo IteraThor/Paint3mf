@@ -181,6 +181,8 @@ const frame = new THREE.LineLoop(new THREE.BufferGeometry(), frameMat);
 frame.renderOrder = 1000;
 frame.visible = false;
 scene.add(frame);
+// Wrapped, the flat frame (which the handles sit on) is drawn faintly next to the outline on the surface.
+const frameFaintMat = new THREE.LineBasicMaterial({ color: 0xe8590c, depthTest: false, transparent: true, opacity: 0.35 });
 // The outline of a wrapped placement, drawn on the surface.
 const wrapFrame = new THREE.LineSegments(new THREE.BufferGeometry(), frameMat);
 wrapFrame.renderOrder = 1000;
@@ -194,12 +196,16 @@ function requestRender() {
   requestAnimationFrame(() => {
     renderQueued = false;
     renderer.render(scene, camera);
+    updateGizmo();
   });
 }
 
+const view = { w: 1, h: 1 };  // the 3D view's size in CSS pixels
 new ResizeObserver(() => {
   const w = viewport.clientWidth, h = viewport.clientHeight;
   if (!w || !h) return;
+  view.w = w;
+  view.h = h;
   renderer.setSize(w, h);
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
@@ -281,7 +287,7 @@ function showHint() {
   el.textContent = !mesh ? ""
     : !library.length && !pendingTiles ? "Add artwork: use Add to Paint 3D in Vectorize, or drop images or SVGs here."
     : !placements.length ? "Drag artwork from the library onto the model, or double-click it."
-    : selected() ? "Drag to move it. Shift+scroll: size, Alt+scroll: turn, Del: remove."
+    : selected() ? "Drag to move it, a corner to resize it, the round handle to turn it. Del: remove."
     : "Click artwork on the model to change it. Export when it looks right.";
 }
 
@@ -908,7 +914,8 @@ function syncWrap(p) {
 function updateFrame() {
   const p = selected();
   const shown = !!(p && mesh && !p.hidden);
-  frame.visible = shown && !p.wrap;
+  frame.visible = shown;
+  frame.material = shown && p.wrap ? frameFaintMat : frameMat;
   wrapFrame.visible = shown && p.wrap;
   if (frame.visible) {
     const { U, V } = basis(p);
@@ -1018,6 +1025,7 @@ function placementAt(hit) {
 // Puts an artwork on the model: at the client point `at` when that is on the model, else where
 // the view looks. Returns the placement.
 const NO_MODEL = "Open a model first: drop an STL or STEP file on the 3D view.";
+const PLACED = "Placed. Drag it to move it, a corner to resize it, the round handle to turn it.";
 
 export function placeItem(item, { at = null } = {}) {
   if (!mesh) {
@@ -1036,7 +1044,7 @@ export function placeItem(item, { at = null } = {}) {
   selectedId = p.id;
   selectedItemId = item.id;
   refresh();
-  say("Placed. Drag it to move it. Shift+scroll: size, Alt+scroll: turn.");
+  say(PLACED);
   return p;
 }
 
@@ -1213,12 +1221,23 @@ $("dwrap").addEventListener("change", () => {
 $("faceview").addEventListener("click", () => selected() && faceCamera(selected()));
 $("dupe").addEventListener("click", () => selected() && duplicate(selected()));
 
+// A size or turn kept in range: size in 0.1 mm steps up to the slider's end, angle in whole
+// degrees from -180 to 179.
+function clampValue(key, v) {
+  if (key === "size") return Math.min(Number($("dsize").max) || 1000, Math.max(0.5, Math.round(v * 10) / 10));
+  if (key === "angle") return ((((Math.round(v) + 180) % 360) + 360) % 360) - 180;
+  return v;
+}
 // Set a placement value from a key or the scroll wheel (kept in range, controls updated).
 function setValue(p, key, v, tag) {
-  if (key === "size") v = Math.min(Number($("dsize").max) || 1000, Math.max(0.5, Math.round(v * 10) / 10));
-  if (key === "angle") v = ((((Math.round(v) + 180) % 360) + 360) % 360) - 180;
   checkpoint(tag);
-  p[key] = v;
+  p[key] = clampValue(key, v);
+  changed(p);
+}
+// Mirror or wrap on / off.
+function toggle(p, key) {
+  checkpoint();
+  p[key] = !p[key];
   changed(p);
 }
 
@@ -1388,7 +1407,7 @@ function endTileDrag(e) {
     selectedItemId = d.item.id;
     stopTileDrag();
     refresh();
-    say("Placed. Drag it to move it. Shift+scroll: size, Alt+scroll: turn.");
+    say(PLACED);
     return;
   }
   const overViewport = d.started && viewport.contains(document.elementFromPoint(e.clientX, e.clientY));
@@ -1415,6 +1434,194 @@ viewport.addEventListener(
   },
   { capture: true, passive: false },
 );
+
+// --- Handles on the selected artwork ---------------------------------------------------------
+//
+// Drawn over the 3D view (HTML, not WebGL) and moved after every frame: the corner handles resize
+// it about its center, the round one above its top edge turns it, and a small toolbar next to it
+// holds the other actions. Dragging the artwork itself still moves it (canvas pointerdown).
+
+const gizmo = $("gizmo");
+const gzCorners = [...gizmo.querySelectorAll(".gz-corner")];
+const gzRot = $("gzrot"), gzBar = $("gzbar"), gzStem = $("gzstem");
+const RESIZE_CURSORS = ["ew-resize", "nwse-resize", "ns-resize", "nesw-resize"];
+const MIN_BOX_PX = 26;  // a box smaller than this on screen gets no corner handles (it would be all handles)
+const ROT_GAP_PX = 26;  // from the top edge to the round handle
+let handleDrag = null;  // {kind: "size" | "angle", el, p, ...} while a handle is dragged
+
+const toScreen = (v) => {
+  const n = v.clone().project(camera);
+  return { x: ((n.x + 1) / 2) * view.w, y: ((1 - n.y) / 2) * view.h, ok: n.z > -1 && n.z < 1 };
+};
+
+// A point of the placement's rectangle (a along U, b along V, in mm from its center), flat in
+// the plane through its center. Wrapped artwork too: its corners on the surface can land on
+// faces turned away, so the handles keep to the flat rectangle, which always reads as one box.
+function rectPoint(p, a, b) {
+  const { U, V } = basis(p);
+  return p.C.clone().addScaledVector(U, a).addScaledVector(V, b);
+}
+
+const putAt = (el, x, y) => (el.style.transform = `translate(${x}px, ${y}px)`);
+
+function updateGizmo() {
+  const p = selected();
+  const c = p && mesh && !p.hidden && !tileDrag ? toScreen(p.C) : null;
+  gizmo.hidden = !c?.ok;
+  if (gizmo.hidden) return;
+  const hw = p.size / 2, hh = heightOf(p) / 2;
+  const corners = gzCorners.map((el) => toScreen(rectPoint(p, el.dataset.sx * hw, el.dataset.sy * hh)));
+  const small = Math.min(Math.hypot(corners[0].x - corners[1].x, corners[0].y - corners[1].y),
+    Math.hypot(corners[1].x - corners[2].x, corners[1].y - corners[2].y)) < MIN_BOX_PX;
+  const shown = [c];
+  gzCorners.forEach((el, i) => {
+    const s = corners[i];
+    el.hidden = (small && handleDrag?.el !== el) || !s.ok;
+    if (el.hidden) return;
+    putAt(el, s.x, s.y);
+    // The resize arrow that points the way this corner goes.
+    const deg = ((Math.atan2(s.y - c.y, s.x - c.x) * 180) / Math.PI + 202.5) % 180;
+    el.style.cursor = RESIZE_CURSORS[Math.floor(deg / 45)];
+    shown.push(s);
+  });
+  // The turn handle: above the middle of the top edge, the way "up" points in the artwork.
+  const top = toScreen(rectPoint(p, 0, hh));
+  let dx = top.x - c.x, dy = top.y - c.y;
+  const l = Math.hypot(dx, dy);
+  [dx, dy] = l > 1 ? [dx / l, dy / l] : [0, -1];
+  const r = { x: top.x + dx * ROT_GAP_PX, y: top.y + dy * ROT_GAP_PX };
+  gzRot.hidden = !top.ok;
+  gzStem.style.display = top.ok ? "" : "none";
+  putAt(gzRot, r.x, r.y);
+  gzStem.setAttribute("x1", top.x);
+  gzStem.setAttribute("y1", top.y);
+  gzStem.setAttribute("x2", r.x);
+  gzStem.setAttribute("y2", r.y);
+  if (top.ok) shown.push(r);
+  // The toolbar: under the box, or over it when there is no room below, always inside the view.
+  $("gzread").textContent = `${fmt(p.size)} × ${fmt(heightOf(p))} mm · ${Math.round(p.angle)}°`;
+  $("gzmirror").setAttribute("aria-pressed", String(p.mirror));
+  $("gzwrap").setAttribute("aria-pressed", String(p.wrap));
+  const xs = shown.map((s) => s.x), ys = shown.map((s) => s.y);
+  const bw = gzBar.offsetWidth, bh = gzBar.offsetHeight, gap = 16, edge = 8;
+  let by = Math.max(...ys) + gap;
+  if (by + bh > view.h - edge) by = Math.min(...ys) - gap - bh;
+  if (by < edge) by = view.h - bh - edge;
+  const bx = Math.min(Math.max(edge, (Math.min(...xs) + Math.max(...xs)) / 2 - bw / 2), view.w - bw - edge);
+  putAt(gzBar, bx, by);
+}
+
+// Where the pointer's ray meets the plane of the artwork (as it was when the drag began), as an
+// offset from its center; null when that plane is seen almost edge-on.
+function onPlane(x, y, d) {
+  const r = canvas.getBoundingClientRect();
+  raycaster.setFromCamera(new THREE.Vector2(((x - r.left) / r.width) * 2 - 1, -((y - r.top) / r.height) * 2 + 1), camera);
+  const { origin, direction } = raycaster.ray;
+  const den = direction.dot(d.N);
+  if (Math.abs(den) < 0.2) return null;
+  const t = d.C.clone().sub(origin).dot(d.N) / den;
+  return t > 0 ? origin.clone().addScaledVector(direction, t).sub(d.C) : null;
+}
+
+function startHandleDrag(e, kind, el) {
+  const p = selected();
+  if (e.button !== 0 || !p) return;
+  e.preventDefault();
+  el.setPointerCapture(e.pointerId);
+  camera.updateMatrixWorld();
+  const { U, V } = basis(p);
+  const d = { kind, el, p, moved: false, x0: e.clientX, y0: e.clientY, c0: toScreen(p.C), size0: p.size, angle0: p.angle, C: p.C.clone(), N: p.N.clone() };
+  d.q0 = onPlane(e.clientX, e.clientY, d);
+  if (kind === "size") {
+    // Along the diagonal through the dragged corner, in the plane (or on screen when edge-on).
+    const sx = Number(el.dataset.sx), sy = Number(el.dataset.sy), hh = heightOf(p) / 2;
+    d.diag = U.multiplyScalar(sx * p.size / 2).addScaledVector(V, sy * hh);
+    if (d.q0 && d.q0.dot(d.diag) <= 1e-6) d.q0 = null;
+  } else d.facing = p.N.dot(camera.position.clone().sub(p.C)) >= 0 ? 1 : -1;
+  handleDrag = d;
+  el.classList.add("active");
+  gizmo.classList.add("dragging");
+}
+
+let handleQueued = null;
+function moveHandleDrag(e) {
+  if (!handleDrag) return;
+  const first = !handleQueued;
+  handleQueued = e;
+  if (first) requestAnimationFrame(applyHandleDrag);
+}
+function applyHandleDrag() {
+  const e = handleQueued, d = handleDrag;
+  handleQueued = null;
+  if (!d || !e || !selected()) return;
+  let v;
+  if (d.kind === "size") {
+    let s;
+    if (d.q0) {
+      const q = onPlane(e.clientX, e.clientY, d);
+      if (!q) return;
+      s = q.dot(d.diag) / d.q0.dot(d.diag);
+    } else {
+      const ax = d.x0 - d.c0.x, ay = d.y0 - d.c0.y, l2 = ax * ax + ay * ay;
+      if (l2 < 4) return;
+      s = ((e.clientX - d.c0.x) * ax + (e.clientY - d.c0.y) * ay) / l2;
+    }
+    v = clampValue("size", d.size0 * Math.max(0.02, s));
+  } else {
+    let turn;
+    const q = d.q0 && onPlane(e.clientX, e.clientY, d);
+    if (q) {
+      const at = (o) => Math.atan2(o.dot(d.p.V0), o.dot(d.p.U0));
+      turn = at(q) - at(d.q0);
+    } else {
+      // On screen (y down): counterclockwise there is counterclockwise seen from the front.
+      const at = (x, y) => Math.atan2(y - d.c0.y, x - d.c0.x);
+      turn = -d.facing * (at(e.clientX, e.clientY) - at(d.x0, d.y0));
+    }
+    v = d.angle0 + (turn * 180) / Math.PI;
+    if (e.shiftKey) v = Math.round(v / 15) * 15;
+    v = clampValue("angle", v);
+  }
+  const key = d.kind;
+  if (v === d.p[key]) return;
+  if (!d.moved) {
+    checkpoint();  // the whole drag is one undo step
+    d.moved = true;
+  }
+  d.p[key] = v;
+  changed(d.p);
+}
+function endHandleDrag() {
+  if (!handleDrag) return;
+  if (handleQueued) applyHandleDrag();  // the last move, not yet drawn
+  handleDrag.el.classList.remove("active");
+  gizmo.classList.remove("dragging");
+  handleDrag = null;
+  requestRender();
+}
+
+for (const el of gzCorners) el.addEventListener("pointerdown", (e) => startHandleDrag(e, "size", el));
+gzRot.addEventListener("pointerdown", (e) => startHandleDrag(e, "angle", gzRot));
+for (const el of [...gzCorners, gzRot]) {
+  el.addEventListener("pointermove", moveHandleDrag);
+  el.addEventListener("pointerup", endHandleDrag);
+  el.addEventListener("pointercancel", endHandleDrag);
+  el.addEventListener("lostpointercapture", endHandleDrag);
+}
+gzRot.addEventListener("dblclick", () => {
+  const p = selected();
+  if (p && p.angle) setValue(p, "angle", 0);
+});
+
+const withSelected = (fn) => () => {
+  const p = selected();
+  if (p) fn(p);
+};
+$("gzmirror").addEventListener("click", withSelected((p) => toggle(p, "mirror")));
+$("gzwrap").addEventListener("click", withSelected((p) => toggle(p, "wrap")));
+$("gzface").addEventListener("click", withSelected(faceCamera));
+$("gzdupe").addEventListener("click", withSelected(duplicate));
+$("gzdel").addEventListener("click", withSelected(removePlacement));
 
 // --- Export ----------------------------------------------------------------------------------
 
@@ -1543,15 +1750,9 @@ document.addEventListener("keydown", (e) => {
   else if ("]}+=".includes(k)) setValue(p, "size", p.size * (e.shiftKey ? 1.01 : 1.1), `key-size:${p.id}`);
   else if (k === "q" || k === "Q") setValue(p, "angle", p.angle - (e.shiftKey ? 1 : 15), `key-angle:${p.id}`);
   else if (k === "e" || k === "E") setValue(p, "angle", p.angle + (e.shiftKey ? 1 : 15), `key-angle:${p.id}`);
-  else if (k === "m" || k === "M") {
-    checkpoint();
-    p.mirror = !p.mirror;
-    changed(p);
-  } else if (k === "w" || k === "W") {
-    checkpoint();
-    p.wrap = !p.wrap;
-    changed(p);
-  } else if (k === "c" || k === "C") faceCamera(p);
+  else if (k === "m" || k === "M") toggle(p, "mirror");
+  else if (k === "w" || k === "W") toggle(p, "wrap");
+  else if (k === "c" || k === "C") faceCamera(p);
   else return;
   e.preventDefault();
 });
