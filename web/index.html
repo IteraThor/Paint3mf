@@ -252,6 +252,48 @@
         </div>
 
         <aside class="settings" aria-label="Paint 3D settings">
+          <div class="it2tabs it2-only" role="tablist" aria-label="What to put on the part">
+            <button id="tabtextures" type="button" role="tab" aria-selected="true">Textures</button>
+            <button id="tabtext" type="button" role="tab" aria-selected="false">Text</button>
+          </div>
+
+          <details class="sec it2-only" data-sec="text" open>
+            <summary><h3>Texts</h3><span id="textcount" class="dim"></span></summary>
+            <div class="sec-body it2text">
+              <ul id="textlist" class="textlist" aria-label="Texts on this face"></ul>
+              <button id="textadd" type="button" class="btn small">+ Add text</button>
+              <div id="texted" class="texted" hidden>
+                <input id="ttext" type="text" maxlength="120" placeholder="Type your text" aria-label="Text" autocomplete="off" spellcheck="false">
+                <div class="fontpick">
+                  <input id="tfontq" type="search" placeholder="Search fonts" aria-label="Search fonts" autocomplete="off">
+                  <div id="tfontlist" class="fontlist" role="listbox" aria-label="Font"></div>
+                  <div class="row">
+                    <button id="tfontlocal" type="button" class="btn small ghost" title="Every font installed on this computer (the browser asks first)">All my fonts</button>
+                    <button id="tfontfile" type="button" class="btn small ghost" title="Load a .ttf, .otf or .woff file (kept in this browser)">Font file…</button>
+                    <input id="tfontinput" type="file" accept=".ttf,.otf,.woff,.woff2,font/ttf,font/otf,font/woff,font/woff2" multiple hidden>
+                  </div>
+                </div>
+                <div class="row">
+                  <label class="check"><input id="tbold" type="checkbox"> Bold</label>
+                  <label class="check"><input id="titalic" type="checkbox"> Italic</label>
+                  <label class="check" title="Tops of the letters toward the middle of the ring: reads upright from the near side"><input id="tflip" type="checkbox"> Upside down</label>
+                </div>
+                <label class="slider" title="Height of the capitals"><span>Height</span><input id="th" type="range" min="2" max="12" step="0.1">
+                  <input id="thn" type="number" min="1" max="12" step="0.1"><span class="unit">mm</span></label>
+                <label class="slider" title="Extra space between the letters (less than 0 pulls them together)"><span>Spacing</span><input id="tsp" type="range" min="-2" max="6" step="0.1">
+                  <input id="tspn" type="number" min="-5" max="20" step="0.1"><span class="unit">mm</span></label>
+                <label class="slider" title="Moves the text toward the outer (more) or inner (less) edge of the face"><span>Offset</span><input id="toff" type="range" min="-6" max="6" step="0.1">
+                  <input id="toffn" type="number" min="-6" max="6" step="0.1"><span class="unit">mm</span></label>
+                <label class="slider" title="Where on the ring it sits (the same as Rotation; Q / E when it is selected)"><span>Position</span><input id="tpos" type="range" min="-180" max="180" step="1">
+                  <input id="tposn" type="number" min="-180" max="180" step="1"><span class="unit">°</span></label>
+                <label class="slider" title="The text this many times, evenly around the ring"><span>Copies</span><input id="tcopies" type="range" min="1" max="12" step="1">
+                  <input id="tcopiesn" type="number" min="1" max="24" step="1"><span class="unit">×</span></label>
+                <label class="check" title="Text color (its filament)"><input id="tcolor" type="color" value="#111111"> Color</label>
+                <p id="thint" class="panel-hint"></p>
+              </div>
+            </div>
+          </details>
+
           <details class="sec" data-sec="library" open>
             <summary><h3>Library</h3><span id="libcount" class="dim"></span></summary>
             <div class="sec-body">

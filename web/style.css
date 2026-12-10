@@ -650,3 +650,45 @@ html.it2 .file-meta:has(.fname:not(:empty))::before { display: none; }
 .libgroup[aria-expanded="false"]::before { content: "▸"; }
 .libgroup:hover { color: var(--ink); }
 .libgroup:first-child { margin-top: 0; }
+.it2tabs { display: flex; gap: 4px; padding: 10px 14px 4px; }
+html.it2 .it2tabs.it2-only { display: flex; }
+.it2tabs button {
+  flex: 1; font: inherit; font-size: 13px; font-weight: 600; padding: 7px 8px; border-radius: 8px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--bg); color: var(--muted);
+}
+.it2tabs button[aria-selected="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.it2tabs button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+html.it2[data-it2tab="text"] [data-sec="library"], html.it2:not([data-it2tab="text"]) [data-sec="text"] { display: none !important; }
+.it2text input[type="text"], .it2text input[type="search"] {
+  font: inherit; font-size: 13px; min-width: 0; width: 100%; box-sizing: border-box; padding: 6px 8px; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--surface); color: var(--ink);
+}
+.it2text #ttext { font-size: 14px; }
+.texted { display: flex; flex-direction: column; gap: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.texted[hidden] { display: none; }
+.it2text input[type="color"] { width: 26px; height: 20px; padding: 0; border: 1px solid var(--line); border-radius: 4px; background: none; cursor: pointer; }
+.it2text .panel-hint.warn { color: var(--danger); }
+.textlist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.textlist:empty { display: none; }
+.textlist li {
+  display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 6px; padding: 5px 6px 5px 9px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--surface); cursor: pointer; font-size: 13px;
+}
+.textlist li.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.textlist li.off { opacity: 0.55; }
+.textlist .tl { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.textlist .tl small { color: var(--muted); margin-left: 6px; font-family: inherit; font-size: 11px; font-style: normal; font-weight: normal; }
+.textlist .del { border: 0; background: none; color: var(--muted); font-size: 16px; line-height: 1; cursor: pointer; padding: 2px 4px; }
+.textlist .del:hover { color: var(--danger); }
+.fontpick { display: flex; flex-direction: column; gap: 6px; }
+.fontlist { max-height: 230px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.fontlist .fg { position: sticky; top: 0; z-index: 1; padding: 4px 8px; font-size: 10.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); background: var(--bg); }
+.fontlist button {
+  display: flex; align-items: baseline; gap: 8px; width: 100%; border: 0; background: none; color: var(--ink); cursor: pointer;
+  text-align: left; padding: 4px 8px; font-size: 17px; line-height: 1.35;
+}
+.fontlist button:hover { background: var(--bg); }
+.fontlist button[aria-selected="true"] { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+.fontlist .fs { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fontlist .fn { flex: none; max-width: 45%; font: 11px system-ui, sans-serif; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fontlist .none { padding: 8px; font-size: 12px; color: var(--muted); }

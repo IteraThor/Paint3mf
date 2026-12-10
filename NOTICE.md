@@ -19,3 +19,11 @@ https://github.com/nothings/stb
 
 `engine/include/isvg/blas_ref.h` reimplements a few reference BLAS/LAPACK routines (dgemm, dgemv,
 dgesv and helpers) following the public netlib algorithms: https://www.netlib.org/lapack/
+
+## TeX Gyre Adventor
+
+`web/it2/fonts/texgyreadventor-*.otf` - TeX Gyre Adventor (regular, bold, italic, bold italic),
+unmodified, by B. Jackowski and J. M. Nowacki (GUST e-foundry), based on URW Gothic L.
+Distributed under the GUST Font License (see `web/it2/fonts/GUST-FONT-LICENSE.txt`), which is the
+LaTeX Project Public License 1.3c: https://www.latex-project.org/lppl.txt
+https://ctan.org/pkg/tex-gyre-adventor

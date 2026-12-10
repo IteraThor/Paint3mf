@@ -10,7 +10,7 @@
 
 import ClipperLib from "../vendor/clipper.mjs";
 
-const OVER = 1.5;  // drawn a little past the band edges, so the whole face is covered
+export const OVER = 1.5;  // drawn a little past the band edges, so the whole face is covered
 const BOARD = [20, 1, 18, 4, 13, 6, 10, 15, 2, 17, 3, 19, 7, 16, 8, 11, 14, 9, 12, 5];
 
 // In menu order within each group; the groups (1 color, 2 colors, …) come from the colors a
@@ -67,7 +67,7 @@ export const RING_TEXTURES = [
   { id: "flames", name: "Flames", make: flames },
 ];
 export const groupName = (colors) => (colors === 1 ? "1 color" : `${colors} colors`);
-const INK = "#111111";  // the one color (its filament can be changed)
+export const INK = "#111111";  // the one color (its filament can be changed)
 
 export function ringTexture(id, rIn, rOut) {
   const t = RING_TEXTURES.find((x) => x.id === id);
@@ -83,7 +83,7 @@ export function ringTexture(id, rIn, rOut) {
 }
 
 // Polar drawing helpers for one band.
-class Geo {
+export class Geo {
   constructor(c, rIn, rOut) {
     Object.assign(this, { c, rIn, rOut, mid: (rIn + rOut) / 2, band: rOut - rIn, r0: rIn - OVER, r1: rOut + OVER });
   }
@@ -299,7 +299,7 @@ function makeFlames(g) {
 // --- Cleaning shapes up for printing (Clipper, in µm) ----------------------------------------
 
 const { Clipper, ClipperOffset, ClipType, PolyType, PolyFillType, JoinType, EndType } = ClipperLib;
-const UM = 1000;
+export const UM = 1000;
 
 function clipOp(a, b, type) {
   const c = new Clipper();
@@ -310,17 +310,17 @@ function clipOp(a, b, type) {
   return out;
 }
 const unite = (a) => clipOp(a, null, ClipType.ctUnion);
-const intersect = (a, b) => clipOp(a, b, ClipType.ctIntersection);
+export const intersect = (a, b) => clipOp(a, b, ClipType.ctIntersection);
 // The shape grown by d mm (shrunk, for d < 0), with round corners.
-function grow(paths, d) {
+export function grow(paths, d) {
   const o = new ClipperOffset(2, 0.01 * UM);
   o.AddPaths(Clipper.CleanPolygons(paths, 0.002 * UM), JoinType.jtRound, EndType.etClosedPolygon);
   const out = [];
   o.Execute(out, d * UM);
   return Clipper.CleanPolygons(out, 0.002 * UM);
 }
-const closeGaps = (p, r) => grow(grow(p, r), -r);  // fills in gaps narrower than 2r
-const openUp = (p, r) => grow(grow(p, -r), r);  // drops anything thinner than 2r
+export const closeGaps = (p, r) => grow(grow(p, r), -r);  // fills in gaps narrower than 2r
+export const openUp = (p, r) => grow(grow(p, -r), r);  // drops anything thinner than 2r
 
 // Nested layers (u, v polygons, mm; each painted over the one before) cleaned up: every visible
 // piece of every layer, and of the background, at least 2r thick, each layer at least m inside the
@@ -353,7 +353,7 @@ function cleanNested(layers, len, edge, r, m) {
 }
 
 // Clipper paths (X = v, Y = u, µm; see cleanNested) as SVG path data, following the ring's curve.
-function uvPaths(g, paths) {
+export function uvPaths(g, paths) {
   return paths.map((p) => {
     const pts = [];
     p.forEach((a, i) => {
@@ -1035,3 +1035,4 @@ function scaleFont(font, k) {
     out[d] = font[d].map((st) => st.line ? { ...st, line: st.line.map(sc) } : st.arc ? { arc: [...sc(st.arc.slice(0, 3)), st.arc[3], st.arc[4]] } : { ring: sc(st.ring) });
   return out;
 }
+

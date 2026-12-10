@@ -55,7 +55,11 @@ let vector = { getSvg: async () => null, revision: () => 0, linkedId: () => null
 // IT2 mode (#it2, it2/it2.js): textures made for a known part's areas instead of the library.
 // Texture items are library items with preset: true (not saved, shown only in IT2 mode); a
 // placement with an area (its id) sits exactly on that area and is not moved or resized by hand.
+// An area holds one texture and, painted over it, one text (slot "text", its item textFor: the
+// area's id; not a tile in the library).
 let it2 = false;
+const changeListeners = [];  // see onChange()
+const notify = () => changeListeners.forEach((fn) => fn());
 let areas = [];  // the model's areas: {id, name, kind: "ring", z, rIn, rOut}
 let currentArea = null;
 
@@ -292,7 +296,7 @@ function showHint() {
   const el = $("studiostatus");
   el.classList.remove("error");
   el.textContent = !mesh ? ""
-    : it2 ? (selected()?.area ? "Turn it with the Rotation slider or Q / E. Pick another texture to swap it." : `Pick a texture for the ${currentArea?.name.toLowerCase() || "part"}.`)
+    : it2 ? (selected()?.slot === "text" ? "Turn the text with the Rotation slider or Q / E. Change it under Text." : selected()?.area ? "Turn it with the Rotation slider or Q / E. Pick another texture to swap it." : `Pick a texture for the ${currentArea?.name.toLowerCase() || "part"}.`)
     : !library.length && !pendingTiles ? "Add artwork: use Add to Paint 3D in Vectorize, or drop images or SVGs here."
     : !placements.length ? "Drag artwork from the library onto the model, or double-click it."
     : selected() ? "Drag to move it (Shift: stay on its plane), a corner to resize it, the round handle to turn it. Del: remove."
@@ -410,7 +414,8 @@ function drawThumb(item) {
 // The big texture an overlay samples; only items on the model have one.
 function ensureTexture(item) {
   if (item.texture) return item.texture;
-  const tex = new THREE.CanvasTexture(drawArt(item.art, colorOf(item), TEX_SIZE));
+  // texts: finer, small letters on a whole ring
+  const tex = new THREE.CanvasTexture(drawArt(item.art, colorOf(item), item.textFor ? 2 * TEX_SIZE : TEX_SIZE));
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = 4;
   item.texture = tex;
@@ -534,7 +539,7 @@ export function setPending(n, text = "Vectorizing…") {
 const foldedGroups = new Set();  // texture groups folded away
 
 function renderLibrary() {
-  const shown = library.filter((item) => !!item.preset === it2);
+  const shown = library.filter((item) => !!item.preset === it2 && !item.textFor);
   const tiles = [];
   shown.forEach((item, i) => {
     // Textures: a heading where a group starts; click it to fold the group away.
@@ -813,6 +818,8 @@ function newPlacement(item, src = null) {
     wrap: src?.wrap ?? false,
     flat: src?.flat ?? false,
     area: src?.area ?? null,
+    slot: src?.slot ?? null,
+    textId: src?.textId ?? null,
     tri: src?.tri ?? -1,
     hidden: src?.hidden ?? false,
     wrapped: null,
@@ -1053,6 +1060,12 @@ function onPlacement(p, hit) {
     const b = l.x * w.ab[6 * j + 1] + l.y * w.ab[6 * j + 3] + l.z * w.ab[6 * j + 5];
     return Math.abs(a) <= p.size / 2 && Math.abs(b) <= heightOf(p) / 2;
   }
+  if (p.slot === "text") {
+    // only where its letters are (the texture under it is clicked everywhere else)
+    const cw = THREE.MathUtils.radToDeg(Math.atan2(hit.point.x, hit.point.y));  // clockwise from +Y
+    const a = (p.mirror ? -1 : 1) * (cw + p.angle);
+    return byId(p.itemId).cover.some(([a0, a1]) => ((((a - a0 + 1) % 360) + 360) % 360) <= a1 - a0 + 2);
+  }
   const { U, V } = basis(p);
   const d = hit.point.clone().sub(p.C);
   return Math.abs(d.dot(U)) <= p.size / 2 && Math.abs(d.dot(V)) <= heightOf(p) / 2 && Math.abs(d.dot(p.N)) <= p.depth;
@@ -1123,7 +1136,7 @@ function duplicate(p) {
 const snapshotOf = (p) => ({
   id: p.id, itemId: p.itemId, C: p.C.toArray(), N: p.N.toArray(), U0: p.U0.toArray(), V0: p.V0.toArray(),
   tri: p.tri, angle: p.angle, size: p.size, depth: p.depth, maxAngle: p.maxAngle, mirror: p.mirror, wrap: p.wrap,
-  flat: p.flat, area: p.area, hidden: p.hidden,
+  flat: p.flat, area: p.area, slot: p.slot, textId: p.textId, hidden: p.hidden,
 });
 let lastTag = null, lastTime = 0;
 // Call before a change. Changes with the same tag in quick succession (a slider drag, scrolling,
@@ -1302,6 +1315,7 @@ function faceCamera(p) {
 // A placement moved or changed size: the cheap update (no list rebuilds).
 function changed(p) {
   updateOverlay(p);
+  notify();
   syncControls();
   $("artsize").textContent = `${fmt(p.size)} × ${fmt(heightOf(p))} mm`;
   const row = $("layers").children[placements.length - 1 - placements.indexOf(p)];
@@ -1331,6 +1345,7 @@ function refresh() {
   renderFilaments();
   updateButtons();
   showHint();
+  notify();
 }
 
 // --- Pointer: select, drag, drop from the library --------------------------------------------
@@ -1347,7 +1362,10 @@ canvas.addEventListener(
     const p = placementAt(pick(e));
     if (!p) return;
     if (p.id !== selectedId) select(p.id);
-    if (p.area) return;  // sits on its area: orbit as usual
+    if (p.area) {
+      down.picked = true;  // the click selected it: letting go keeps it selected
+      return;  // sits on its area: orbit as usual
+    }
     // Where on the artwork it was grabbed, so a drag on its plane does not jump to the pointer.
     const hit0 = planeHit(p, e);
     drag = { id: e.pointerId, p, moved: false, grab: hit0 ? hit0.sub(p.C) : new THREE.Vector3() };
@@ -1412,7 +1430,7 @@ canvas.addEventListener("pointerup", (e) => {
     return;
   }
   if (e.button !== 0 || !down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
-  if (selectedId) select(null);  // a click on the model or the background: select none
+  if (selectedId && !down.picked) select(null);  // a click on the model or the background: select none
 });
 
 // Dragging a library tile onto the model: while over the model the artwork is shown where it
@@ -1903,7 +1921,7 @@ export function setGuides(list) {
 // taking those off the model). A texture keeps its color choices while the page is open.
 export function setTextures(list) {
   const keep = new Set(list.map((t) => t.key));
-  for (const item of library.filter((i) => i.preset)) if (!keep.has(item.key)) dropPreset(item);
+  for (const item of library.filter((i) => i.preset && !i.textFor)) if (!keep.has(item.key)) dropPreset(item);
   for (const t of list) {
     if (library.some((i) => i.preset && i.key === t.key)) continue;
     try {
@@ -1939,14 +1957,13 @@ function applyToArea(item) {
     return;
   }
   checkpoint();
-  let p = placements.find((q) => q.area === area.id);
+  let p = placements.find((q) => q.area === area.id && !q.slot);
   if (p) p.itemId = item.id;
   else {
-    p = newPlacement(item, {
-      C: [0, 0, area.z], N: [0, 0, 1], U0: [1, 0, 0], V0: [0, 1, 0], tri: -1, angle: area.angle ?? 0,
-      size: item.art.viewBox[2], depth: area.depth ?? 2, maxAngle: 30, area: area.id,
-    });
-    placements.push(p);
+    p = onArea(item, area);
+    // under the area's text
+    const t = placements.findIndex((q) => q.area === area.id && q.slot === "text");
+    placements.splice(t < 0 ? placements.length : t, 0, p);
   }
   selectedId = p.id;
   selectedItemId = item.id;
@@ -1954,6 +1971,87 @@ function applyToArea(item) {
   flashTile(item.id);
   refresh();
 }
+
+function onArea(item, area, slot = null) {
+  return newPlacement(item, {
+    C: [0, 0, area.z], N: [0, 0, 1], U0: [1, 0, 0], V0: [0, 1, 0], tri: -1, angle: area.angle ?? 0,
+    size: item.art.viewBox[2], depth: area.depth ?? 2, maxAngle: 30, area: area.id, slot,
+  });
+}
+
+// Texts on the current area, over its texture (it2.js): each one a placement (slot "text", textId)
+// with an item of its own (textFor: the text's id, spec: what it was drawn from, cover: the angles
+// its letters cover; not a tile in the library). Typing in one text is one undo step.
+//
+// putText(id, t): t = {name, svg, thumb, spec, from, to} drawn for the area (from / to: the angles
+// each copy covers, see it2/text.js), and angle: its turn when it is new; null takes it off.
+export function putText(id, t) {
+  const area = currentArea;
+  if (!mesh || !area) return;
+  let p = placements.find((q) => q.slot === "text" && q.textId === id);
+  if (!t) {
+    if (p) removePlacement(p);
+    return;
+  }
+  let item = library.find((i) => i.textFor === id);
+  let art, thumbArt;
+  try {
+    art = parseArt(t.svg, t.name);
+    thumbArt = parseArt(t.thumb, t.name);
+  } catch (err) {
+    console.warn("Text skipped:", err);
+    return;
+  }
+  const fields = { name: t.name, svg: t.svg, art, thumbArt, spec: t.spec, cover: t.from.map((a, i) => [a, t.to[i]]) };
+  if (item) {
+    // Colors the text no longer uses drop their filament choice.
+    for (const hex of Object.keys(item.map)) if (!art.colors.some((c) => c.hex === hex)) delete item.map[hex];
+    Object.assign(item, fields);
+    item.version++;
+  } else {
+    item = { id: uid(), key: `text:${id}`, group: "", created: Date.now(), map: {}, source: null, rev: 0, version: 1, thumbUrl: "", texture: null, preset: true, textFor: id, ...fields };
+    library.push(item);
+  }
+  checkpoint(`text:${id}`);
+  if (!p) {
+    p = onArea(item, area, "text");
+    p.textId = id;
+    if (Number.isFinite(t.angle)) p.angle = t.angle;
+    placements.push(p);
+    selectedId = p.id;
+    selectedItemId = item.id;
+  }
+  p.itemId = item.id;
+  redrawItem(item);
+  refresh();
+}
+// The texts on the current area, in paint order: [{id, spec, angle, hidden, selected}].
+export function areaTexts() {
+  if (!currentArea) return [];
+  return placements.filter((p) => p.slot === "text" && p.area === currentArea.id).map((p) => ({
+    id: p.textId, spec: byId(p.itemId).spec, angle: p.angle, hidden: p.hidden, selected: p.id === selectedId, thumbUrl: byId(p.itemId).thumbUrl,
+  }));
+}
+const textPlacement = (id) => placements.find((q) => q.slot === "text" && q.textId === id);
+export function selectText(id) {
+  const p = textPlacement(id);
+  if (p) select(p.id);
+}
+// Turns a text to deg degrees (counterclockwise seen from above, like the Rotation slider).
+export function setTextAngle(id, deg) {
+  const p = textPlacement(id);
+  if (p) setValue(p, "angle", deg, `angle:${p.id}`);
+}
+// Turns several texts at once, as part of the last change (one undo step with it): {id: deg}.
+export function setTextAngles(angles) {
+  for (const [id, deg] of Object.entries(angles)) {
+    const p = textPlacement(id);
+    if (p) p.angle = clampValue("angle", deg);
+  }
+  refresh();
+}
+// fn() after every change to the placements (to follow turns, removals and undo).
+export const onChange = (fn) => changeListeners.push(fn);
 
 // --- API for the vectorizer (app.js) ---------------------------------------------------------
 

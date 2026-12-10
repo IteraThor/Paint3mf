@@ -4,6 +4,7 @@
 
 import { IT2_MODELS } from "./models.js";
 import { RING_TEXTURES, groupName, ringTexture } from "./textures.js";
+import { textPanel } from "./text-panel.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -11,7 +12,7 @@ export async function start(studio) {
   studio.setIt2();
   document.title = "IteraThor IT2 · Paint3MF";
   $("paint-title").textContent = "IteraThor IT2";
-  document.querySelector(".tagline").textContent = "Pick a part, click a texture, export a multi-color 3MF.";
+  document.querySelector(".tagline").textContent = "Pick a part, click a texture, add text, export a multi-color 3MF.";
   document.querySelector('[data-sec="library"] h3').textContent = "Textures";
 
   const modelSel = $("it2model"), areaSel = $("it2area");
@@ -19,11 +20,13 @@ export async function start(studio) {
   const saved = localStorage.getItem("it2.model");
   if (IT2_MODELS.some((m) => m.id === saved)) modelSel.value = saved;
 
-  let model = null;
+  let model = null, area = null;
   async function open(id) {
     const m = IT2_MODELS.find((x) => x.id === id);
+    text.pause();
     if (!(await studio.loadModelUrl(m.file, m.file.split("/").pop()))) {
       if (model) modelSel.value = model.id;  // stayed on the one before (or it failed)
+      if (model) text.show(model, area);
       return;
     }
     model = m;
@@ -33,12 +36,25 @@ export async function start(studio) {
     studio.setGuides(armBoxes(m.cameraArms));
     useArea(m.areas[0]);
   }
-  function useArea(area) {
+  function useArea(a) {
+    area = a;
     studio.setAreas(model.areas, area);
     studio.setTextures(area ? texturesFor(area) : []);
+    text.show(model, area);
   }
   modelSel.addEventListener("change", () => open(modelSel.value));
   areaSel.addEventListener("change", () => useArea(model.areas.find((a) => a.id === areaSel.value)));
+  const text = textPanel(studio);
+  // Textures and Text: two tabs over the panel (the sections below them stay).
+  const tabs = { textures: $("tabtextures"), text: $("tabtext") };
+  const showTab = (name) => {
+    document.documentElement.dataset.it2tab = name;
+    for (const [k, b] of Object.entries(tabs)) b.setAttribute("aria-selected", String(k === name));
+    localStorage.setItem("it2.tab", name);
+  };
+  for (const [k, b] of Object.entries(tabs)) b.addEventListener("click", () => showTab(k));
+  showTab(localStorage.getItem("it2.tab") === "text" ? "text" : "textures");
+  text.onPick(() => showTab("text"));
   await open(modelSel.value);
 }
 
