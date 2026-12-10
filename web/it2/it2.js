@@ -3,7 +3,7 @@
 // areas: click one and it sits exactly on the area.
 
 import { IT2_MODELS } from "./models.js";
-import { RING_TEXTURES, ringTexture } from "./textures.js";
+import { RING_TEXTURES, groupName, ringTexture } from "./textures.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -43,5 +43,9 @@ export async function start(studio) {
 
 function texturesFor(area) {
   if (area.kind !== "ring") return [];
-  return RING_TEXTURES.map((t) => ({ key: `${area.kind}:${area.rIn}:${area.rOut}:${t.id}`, name: t.name, ...ringTexture(t.id, area.rIn, area.rOut) }));
+  // Grouped by how many colors they use (fewest first), in list order within a group.
+  return RING_TEXTURES.map((t) => {
+    const made = ringTexture(t.id, area.rIn, area.rOut);
+    return { key: `${area.kind}:${area.rIn}:${area.rOut}:${t.id}`, name: t.name, group: groupName(made.colors), ...made };
+  }).sort((a, b) => a.colors - b.colors);
 }

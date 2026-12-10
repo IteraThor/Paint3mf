@@ -2,13 +2,18 @@
 //
 // Coordinates are those of Paint 3D once the model is open: centered in X / Y, bottom at Z = 0.
 // An area of kind "ring" is a flat ring-shaped face facing up (+Z) at height z, centered on the
-// model, from radius rIn to rOut (mm); depth: how far above / below z still gets painted.
+// model, from radius rIn to rOut (mm); depth: how far above / below z still gets painted; angle:
+// the rotation a texture starts at (degrees, counterclockwise seen from above).
+//
+// Ring textures have 20 at their top and the dartboard numbers clockwise from there, 18° apart.
 
 export const IT2_MODELS = [
   {
     id: "diy-ring",
     name: "DIY Ring",
     file: "it2/models/00_DIY_Ring.stl",
-    areas: [{ id: "front", name: "Front face", kind: "ring", z: 27.453, rIn: 350.6, rOut: 364.1, depth: 2 }],
+    // The ring has 9 joint cutouts, 40° apart, at 10° + k · 40° clockwise from +Y. Turned 20°,
+    // the 11 sits centered on the one at 250° (and 20 points 20° left of +Y).
+    areas: [{ id: "front", name: "Front face", kind: "ring", z: 27.453, rIn: 350.6, rOut: 364.1, depth: 2, angle: 20 }],
   },
 ];

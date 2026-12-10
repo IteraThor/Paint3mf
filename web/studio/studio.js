@@ -531,30 +531,26 @@ export function setPending(n, text = "Vectorizing…") {
   showHint();
 }
 
+const foldedGroups = new Set();  // texture groups folded away
+
 function renderLibrary() {
   const shown = library.filter((item) => !!item.preset === it2);
-  const tiles = shown.map((item) => {
-    const uses = placements.filter((p) => p.itemId === item.id).length;
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = `tile${item.id === selectedItemId ? " on" : ""}`;
-    b.title = item.preset ? `${item.name}: click to put it on the ${currentArea?.name.toLowerCase() || "part"}` : `${item.name}: drag onto the model, or double-click`;
-    b.innerHTML = `<span class="thumb checker"><img alt="" draggable="false"></span><span class="tname"></span>${uses ? `<span class="uses" title="On the model ${uses}×">${uses}</span>` : ""}`;
-    b.querySelector("img").src = item.thumbUrl;
-    b.querySelector(".tname").textContent = item.name;
-    const since = performance.now() - flash.at;
-    if (item.id === flash.id && since < FLASH_MS) {
-      b.classList.add("flash");
-      b.style.animationDelay = `${-since}ms`;
+  const tiles = [];
+  shown.forEach((item, i) => {
+    // Textures: a heading where a group starts; click it to fold the group away.
+    if (item.preset && item.group && item.group !== shown[i - 1]?.group) {
+      const h = document.createElement("button");
+      h.type = "button";
+      h.className = "libgroup";
+      h.setAttribute("aria-expanded", String(!foldedGroups.has(item.group)));
+      h.textContent = `${item.group} (${shown.filter((x) => x.group === item.group).length})`;
+      h.addEventListener("click", () => {
+        if (!foldedGroups.delete(item.group)) foldedGroups.add(item.group);
+        renderLibrary();
+      });
+      tiles.push(h);
     }
-    if (item.preset) {
-      b.addEventListener("click", () => applyToArea(item));
-      return b;
-    }
-    b.addEventListener("click", () => selectItem(item.id));
-    b.addEventListener("dblclick", () => placeItem(item));
-    b.addEventListener("pointerdown", (e) => startTileDrag(e, item));
-    return b;
+    if (!(item.preset && foldedGroups.has(item.group))) tiles.push(libTile(item));
   });
   for (let i = 0; i < pendingTiles; i++) {
     const b = document.createElement("div");
@@ -566,6 +562,34 @@ function renderLibrary() {
   $("libgrid").replaceChildren(...tiles, $("libadd"));
   $("libcount").textContent = shown.length ? String(shown.length) : "";
   renderDetail();
+}
+
+function libTile(item) {
+  const uses = placements.filter((p) => p.itemId === item.id).length;
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = `tile${item.id === selectedItemId ? " on" : ""}`;
+  b.title = item.preset ? `${item.name}: click to put it on the ${currentArea?.name.toLowerCase() || "part"}` : `${item.name}: drag onto the model, or double-click`;
+  b.innerHTML = `<span class="thumb checker"><img alt="" draggable="false"></span><span class="tname"></span>${uses ? `<span class="uses" title="On the model ${uses}×">${uses}</span>` : ""}`;
+  b.querySelector("img").src = item.thumbUrl;
+  b.querySelector(".tname").textContent = item.name;
+  const since = performance.now() - flash.at;
+  if (item.id === flash.id && since < FLASH_MS) {
+    b.classList.add("flash");
+    b.style.animationDelay = `${-since}ms`;
+  }
+  if (item.preset) {
+    // A texture is shown on the part's color, the way it looks on the model.
+    const thumb = b.querySelector(".thumb");
+    thumb.classList.remove("checker");
+    thumb.style.background = baseColor;
+    b.addEventListener("click", () => applyToArea(item));
+    return b;
+  }
+  b.addEventListener("click", () => selectItem(item.id));
+  b.addEventListener("dblclick", () => placeItem(item));
+  b.addEventListener("pointerdown", (e) => startTileDrag(e, item));
+  return b;
 }
 
 function renderDetail() {
@@ -1851,7 +1875,8 @@ export function setAreas(list, current = list[0]) {
   refresh();
 }
 
-// The textures for the current area: [{key, name, svg, thumb}], replacing the ones before (and
+// The textures for the current area: [{key, name, group, svg, thumb}] (shown under a heading per
+// group, in order), replacing the ones before (and
 // taking those off the model). A texture keeps its color choices while the page is open.
 export function setTextures(list) {
   const keep = new Set(list.map((t) => t.key));
@@ -1860,7 +1885,7 @@ export function setTextures(list) {
     if (library.some((i) => i.preset && i.key === t.key)) continue;
     try {
       library.push(Object.assign(
-        { id: uid(), key: t.key, name: t.name, svg: t.svg, created: Date.now(), map: {}, source: null, rev: 0, version: 1, thumbUrl: "", texture: null, preset: true },
+        { id: uid(), key: t.key, name: t.name, group: t.group || "", svg: t.svg, created: Date.now(), map: {}, source: null, rev: 0, version: 1, thumbUrl: "", texture: null, preset: true },
         { art: parseArt(t.svg, t.name), thumbArt: parseArt(t.thumb, t.name) },
       ));
       drawThumb(library.at(-1));
@@ -1895,7 +1920,7 @@ function applyToArea(item) {
   if (p) p.itemId = item.id;
   else {
     p = newPlacement(item, {
-      C: [0, 0, area.z], N: [0, 0, 1], U0: [1, 0, 0], V0: [0, 1, 0], tri: -1, angle: 0,
+      C: [0, 0, area.z], N: [0, 0, 1], U0: [1, 0, 0], V0: [0, 1, 0], tri: -1, angle: area.angle ?? 0,
       size: item.art.viewBox[2], depth: area.depth ?? 2, maxAngle: 30, area: area.id,
     });
     placements.push(p);
