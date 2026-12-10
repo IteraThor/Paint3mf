@@ -267,18 +267,19 @@
                   <input id="dsizen" type="number" min="0.5" step="0.5"><span class="unit">mm</span></label>
                 <label class="slider" title="Alt + scroll over the model, or Q and E"><span>Rotation</span><input id="drot" type="range" min="-180" max="180" step="1">
                   <input id="drotn" type="number" min="-180" max="180" step="1"><span class="unit">°</span></label>
+                <label class="check" title="Follow the surface over edges and around curves, like a sticker, instead of projecting straight on (W)"><input id="dwrap" type="checkbox"> Wrap around edges</label>
                 <div class="row">
                   <label class="check" title="M"><input id="dmirror" type="checkbox"> Mirror</label>
                   <button id="faceview" type="button" class="btn small ghost" title="Project straight along the current view (C)">Face camera</button>
                   <button id="dupe" type="button" class="btn small ghost" title="Duplicate (Ctrl+D)">Duplicate</button>
                 </div>
-                <details class="advanced">
+                <details id="dadvanced" class="advanced">
                   <summary>Advanced</summary>
                   <label class="slider" title="How far in front of and behind the artwork the surface still gets painted">
                     <span>Depth</span><input id="ddepth" type="range" min="0.5" max="100" step="0.5">
                     <input id="ddepthn" type="number" min="0.1" step="0.5"><span class="unit">mm</span></label>
                   <label class="slider" title="Surfaces turned further away from the artwork than this are not painted">
-                    <span>Wrap</span><input id="dmax" type="range" min="5" max="89" step="1">
+                    <span>Angle</span><input id="dmax" type="range" min="5" max="89" step="1">
                     <input id="dmaxn" type="number" min="1" max="89" step="1"><span class="unit">°</span></label>
                 </details>
               </div>
@@ -343,6 +344,7 @@
           <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>Smaller / larger artwork (<kbd>Shift</kbd>: fine)</dd>
           <dt><kbd>Q</kbd> <kbd>E</kbd></dt><dd>Rotate 15° (<kbd>Shift</kbd>: 1°)</dd>
           <dt><kbd>M</kbd></dt><dd>Mirror</dd>
+          <dt><kbd>W</kbd></dt><dd>Wrap around edges</dd>
           <dt><kbd>C</kbd></dt><dd>Face the camera</dd>
           <dt><kbd>Ctrl</kbd>+<kbd>D</kbd></dt><dd>Duplicate</dd>
           <dt><kbd>Del</kbd></dt><dd>Remove from the model</dd>

@@ -5,6 +5,8 @@
 // same way the bake projects it, so it can be moved, resized, hidden or removed at any time.
 // Export bakes the visible placements in order (later ones paint over earlier ones): the geometry
 // worker cuts the triangles along the artwork outlines and gives each piece its filament.
+// A placement can also wrap around edges (unfold.js): then the overlay has a geometry of its own,
+// the triangles it covers with their unfolded coordinates, and the bake gets the same coordinates.
 //
 // Filaments follow the artwork: each artwork color goes to a target (its own color, another
 // filament's color, the model's base filament, or not painted), and the filaments are the base
@@ -15,6 +17,7 @@ import { OrbitControls } from "../vendor/three/addons/OrbitControls.js";
 import { STLLoader } from "../vendor/three/addons/STLLoader.js";
 import { parseArt, drawArt } from "./art.js";
 import { build3mf } from "./export3mf.js";
+import { surface, unfold } from "./unfold.js";
 import * as store from "./library-store.js";
 import { toast, typing, prefs } from "../ui.js";
 
@@ -27,6 +30,8 @@ const THUMB_SIZE = 160;
 // --- State ---------------------------------------------------------------------------------
 
 let mesh = null;  // {pos: Float64Array, tri: Uint32Array, fil: Uint8Array}, unpainted
+let meshSurface = null;  // its neighbors and flat faces (unfold.js), made when something first wraps
+let meshGen = 0;  // bumped for every model opened
 let modelName = "model";
 let baseColor = prefs.get("baseColor", "#d6d3cc");
 // Library items: {id, name, svg, created, art (parseArt), map: {hex: 0 | "base" | "#rrggbb"} (only
@@ -36,8 +41,9 @@ const library = [];
 let selectedItemId = null;
 let pendingPlace = null;  // an item to place as soon as a model is open
 let pendingTiles = 0;  // images still being vectorized for the library
-// Placements: {id, itemId, C, N, U0, V0 (Vector3), angle, size, depth, maxAngle, mirror, hidden,
-// overlay (Mesh)}, in paint order.
+// Placements: {id, itemId, C, N, U0, V0 (Vector3), tri (the triangle C is on), angle, size, depth,
+// maxAngle, mirror, wrap, hidden, overlay (Mesh), wrapped (unfold() result, see wrapOf)}, in paint
+// order.
 let placements = [];
 let selectedId = null;
 let placementSeq = 0;
@@ -101,9 +107,16 @@ const VERTEX = /* glsl */ `
   attribute vec3 aFaceN;
   varying vec3 vPos;
   varying vec3 vN;
+  #ifdef WRAP
+  attribute vec2 aUV;
+  varying vec2 vUV;
+  #endif
   void main() {
     vPos = position;
     vN = aFaceN;
+    #ifdef WRAP
+    vUV = aUV;
+    #endif
     gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
   }`;
 const LIGHT = /* glsl */ `
@@ -125,7 +138,8 @@ const baseMaterial = new THREE.ShaderMaterial({
 });
 
 // One per placement: the artwork where it lands on the surface, nothing elsewhere. Same
-// projection as the bake (geometry-worker.js).
+// projection as the bake (geometry-worker.js); wrapped (WRAP), the unfolded coordinates come with
+// the triangles.
 const OVERLAY = /* glsl */ `
   uniform vec3 uCam, uC, uU, uV, uN;
   uniform float uK, uDepth, uCosMin;
@@ -133,14 +147,21 @@ const OVERLAY = /* glsl */ `
   uniform sampler2D uTex;
   varying vec3 vPos;
   varying vec3 vN;
+  #ifdef WRAP
+  varying vec2 vUV;
+  #endif
   ${LIGHT}
   void main() {
     vec3 n = normalize(vN);
+    #ifdef WRAP
+    vec2 uv = vUV;
+    #else
     vec3 d = vPos - uC;
     if (dot(n, uN) < uCosMin || abs(dot(d, uN)) > uDepth) discard;
     float x = uVB.z * 0.5 + dot(d, uU) * uK;
     float y = uVB.w * 0.5 - dot(d, uV) * uK;
     vec2 uv = vec2(x / uVB.z, 1.0 - y / uVB.w);
+    #endif
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) discard;
     vec4 t = texture2D(uTex, uv);
     if (t.a < 0.004) discard;
@@ -160,6 +181,11 @@ const frame = new THREE.LineLoop(new THREE.BufferGeometry(), frameMat);
 frame.renderOrder = 1000;
 frame.visible = false;
 scene.add(frame);
+// The outline of a wrapped placement, drawn on the surface.
+const wrapFrame = new THREE.LineSegments(new THREE.BufferGeometry(), frameMat);
+wrapFrame.renderOrder = 1000;
+wrapFrame.visible = false;
+scene.add(wrapFrame);
 
 let renderQueued = false;
 function requestRender() {
@@ -212,7 +238,7 @@ function buildGeometry() {
   model.geometry.dispose();
   model.geometry = g;
   model.visible = true;
-  for (const p of placements) p.overlay.geometry = g;
+  for (const p of placements) if (!p.wrap) p.overlay.geometry = g;
   requestRender();
 }
 
@@ -318,6 +344,8 @@ async function loadModel(file) {
     const shift = [-(min[0] + max[0]) / 2, -(min[1] + max[1]) / 2, -min[2]];
     for (let i = 0; i < pos.length; i++) pos[i] += shift[i % 3];
     mesh = { pos, tri, fil: new Uint8Array(tri.length / 3).fill(1) };
+    meshSurface = null;
+    meshGen++;
     modelName = file.name.replace(/\.[^.]+$/, "") || "model";
     for (const p of placements) disposePlacement(p);
     placements = [];
@@ -738,7 +766,10 @@ function newPlacement(item, src = null) {
     depth: src?.depth ?? Math.max(2, Math.round(size * 0.25)),
     maxAngle: src?.maxAngle ?? 75,
     mirror: src?.mirror ?? false,
+    wrap: src?.wrap ?? false,
+    tri: src?.tri ?? -1,
     hidden: src?.hidden ?? false,
+    wrapped: null,
   };
   ensureTexture(item);
   p.overlay = makeOverlay();
@@ -748,6 +779,7 @@ function newPlacement(item, src = null) {
 function disposePlacement(p) {
   scene.remove(p.overlay);
   p.overlay.material.dispose();
+  if (p.overlay.geometry !== model.geometry) p.overlay.geometry.dispose();
 }
 
 function basis(p) {
@@ -763,10 +795,11 @@ const heightOf = (p) => {
   return (p.size * vb[3]) / vb[2];
 };
 
-// Move a placement to point/normal. fresh: pick "up" anew (world Z, or the screen's up on
-// horizontal faces); otherwise carry its current up direction along.
-function orient(p, point, normal, fresh) {
+// Move a placement to point/normal (on triangle face, when known). fresh: pick "up" anew (world Z,
+// or the screen's up on horizontal faces); otherwise carry its current up direction along.
+function orient(p, point, normal, fresh, face = p.tri) {
   p.C.copy(point);
+  p.tri = face;
   p.N.copy(normal).normalize();
   let ref;
   if (fresh) {
@@ -791,14 +824,92 @@ function updateOverlay(p) {
   u.uDepth.value = p.depth;
   u.uCosMin.value = Math.cos((p.maxAngle * Math.PI) / 180);
   u.uTex.value = ensureTexture(item);
+  syncWrap(p);
   p.overlay.visible = !!mesh && !p.hidden;
   if (p.id === selectedId) updateFrame();
   requestRender();
 }
 
+// Where a wrapped placement lands: unfold() from its center, done again when it moved or changed.
+function wrapOf(p) {
+  if (!(p.tri >= 0 && p.tri < mesh.tri.length / 3)) p.tri = nearestTriangle(p.C);
+  const { U, V } = basis(p);
+  const h = heightOf(p);
+  const key = [meshGen, p.tri, ...p.C.toArray(), ...U.toArray(), ...V.toArray(), p.size, h].join(",");
+  if (p.wrapped?.key === key) return p.wrapped;
+  meshSurface ??= surface(mesh.pos, mesh.tri);
+  const w = unfold(mesh.pos, mesh.tri, meshSurface, { C: p.C.toArray(), U: U.toArray(), V: V.toArray(), start: p.tri, w: p.size, h });
+  w.key = key;
+  p.wrapped = w;
+  return w;
+}
+
+// The triangle nearest to a point (for a placement that does not know its own).
+function nearestTriangle(point) {
+  const { pos, tri } = mesh;
+  const t3 = new THREE.Triangle(), q = new THREE.Vector3();
+  let best = 0, bestD = Infinity;
+  for (let t = 0; t < tri.length / 3; t++) {
+    t3.a.fromArray(pos, 3 * tri[3 * t]);
+    t3.b.fromArray(pos, 3 * tri[3 * t + 1]);
+    t3.c.fromArray(pos, 3 * tri[3 * t + 2]);
+    const d = t3.closestPointToPoint(point, q).distanceToSquared(point);
+    if (d < bestD) (bestD = d), (best = t);
+  }
+  return best;
+}
+
+// A wrapped overlay draws only the triangles the artwork covers, with their unfolded coordinates;
+// otherwise it shares the model's geometry and projects in the shader.
+function syncWrap(p) {
+  const mat = p.overlay.material;
+  const on = p.wrap && !!mesh;
+  if (!!mat.defines.WRAP !== on) {
+    if (on) mat.defines.WRAP = 1;
+    else delete mat.defines.WRAP;
+    mat.needsUpdate = true;
+  }
+  if (!on) {
+    if (p.overlay.geometry !== model.geometry) {
+      p.overlay.geometry.dispose();
+      p.overlay.geometry = model.geometry;
+    }
+    return;
+  }
+  if (p.hidden) return;
+  const w = wrapOf(p);
+  if (p.overlay.geometry.userData.wrapped === w) return;
+  const { pos, tri } = mesh;
+  const faceN = model.geometry.getAttribute("aFaceN").array;
+  const n = w.tris.length, h = heightOf(p);
+  const P = new Float32Array(9 * n), N = new Float32Array(9 * n), UV = new Float32Array(6 * n);
+  for (let j = 0; j < n; j++) {
+    const t = w.tris[j];
+    for (let k = 0; k < 3; k++) {
+      const v = tri[3 * t + k], o = 9 * j + 3 * k;
+      for (let c = 0; c < 3; c++) {
+        P[o + c] = pos[3 * v + c];
+        N[o + c] = faceN[9 * t + 3 * k + c];
+      }
+      UV[6 * j + 2 * k] = 0.5 + w.ab[6 * j + 2 * k] / p.size;
+      UV[6 * j + 2 * k + 1] = 0.5 + w.ab[6 * j + 2 * k + 1] / h;
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(P, 3));
+  g.setAttribute("aFaceN", new THREE.BufferAttribute(N, 3));
+  g.setAttribute("aUV", new THREE.BufferAttribute(UV, 2));
+  g.computeBoundingSphere();
+  g.userData.wrapped = w;
+  if (p.overlay.geometry !== model.geometry) p.overlay.geometry.dispose();
+  p.overlay.geometry = g;
+}
+
 function updateFrame() {
   const p = selected();
-  frame.visible = !!(p && mesh && !p.hidden);
+  const shown = !!(p && mesh && !p.hidden);
+  frame.visible = shown && !p.wrap;
+  wrapFrame.visible = shown && p.wrap;
   if (frame.visible) {
     const { U, V } = basis(p);
     const w = p.size / 2, h = heightOf(p) / 2;
@@ -806,7 +917,46 @@ function updateFrame() {
     frame.geometry.dispose();
     frame.geometry = new THREE.BufferGeometry().setFromPoints(pts);
   }
+  if (wrapFrame.visible) {
+    wrapFrame.geometry.dispose();
+    wrapFrame.geometry = new THREE.BufferGeometry().setFromPoints(wrapOutline(p));
+  }
   requestRender();
+}
+
+// A wrapped placement's outline on the surface: its four sides, cut into one piece per triangle
+// they cross (pairs of points, for LineSegments).
+function wrapOutline(p) {
+  const w = wrapOf(p), { pos, tri } = mesh;
+  const hw = p.size / 2, hh = heightOf(p) / 2;
+  const sides = [[-hw, hh, hw, hh], [hw, hh, hw, -hh], [hw, -hh, -hw, -hh], [-hw, -hh, -hw, hh]];
+  const pts = [];
+  for (let j = 0; j < w.tris.length; j++) {
+    const q = w.ab.subarray(6 * j, 6 * j + 6);
+    const area = (q[2] - q[0]) * (q[5] - q[1]) - (q[4] - q[0]) * (q[3] - q[1]);
+    if (!area) continue;
+    const sg = Math.sign(area);
+    for (const [ax, ay, bx, by] of sides) {
+      // The part of the side inside the triangle: f(s) >= 0 for each of its edges.
+      let s0 = 0, s1 = 1;
+      for (let e = 0; e < 3 && s0 < s1; e++) {
+        const px = q[2 * e], py = q[2 * e + 1], ex = q[(2 * e + 2) % 6] - px, ey = q[(2 * e + 3) % 6] - py;
+        const f0 = sg * (ex * (ay - py) - ey * (ax - px)), df = sg * (ex * (by - ay) - ey * (bx - ax));
+        if (df > 0) s0 = Math.max(s0, -f0 / df);
+        else if (df < 0) s1 = Math.min(s1, -f0 / df);
+        else if (f0 < 0) s1 = -1;
+      }
+      if (s1 - s0 < 1e-9) continue;
+      for (const s of [s0, s1]) {
+        const x = ax + s * (bx - ax) - q[0], y = ay + s * (by - ay) - q[1];
+        const l1 = (x * (q[5] - q[1]) - (q[4] - q[0]) * y) / area, l2 = ((q[2] - q[0]) * y - x * (q[3] - q[1])) / area;
+        const pt = new THREE.Vector3();
+        [1 - l1 - l2, l1, l2].forEach((l, k) => pt.addScaledVector(new THREE.Vector3().fromArray(pos, 3 * tri[3 * (w.tris[j]) + k]), l));
+        pts.push(pt);
+      }
+    }
+  }
+  return pts;
 }
 
 const raycaster = new THREE.Raycaster();
@@ -826,7 +976,7 @@ function hitInfo(hit, dir) {
   const normal = new THREE.Vector3().fromBufferAttribute(model.geometry.getAttribute("aFaceN"), hit.face.a);
   // Hit from behind (inside a hollow part): use the side facing the viewer.
   if (normal.dot(dir) > 0) normal.negate();
-  return { point: hit.point, normal };
+  return { point: hit.point, normal, face: hit.faceIndex };
 }
 function pickClient(x, y) {
   const r = renderer.domElement.getBoundingClientRect();
@@ -844,6 +994,18 @@ function viewHit() {
 
 function onPlacement(p, hit) {
   if (!hit || p.hidden) return false;
+  if (p.wrap) {
+    const w = wrapOf(p);
+    w.index ??= new Map(Array.from(w.tris, (t, j) => [t, j]));
+    const j = w.index.get(hit.face);
+    if (j === undefined) return false;
+    const corner = (k) => new THREE.Vector3().fromArray(mesh.pos, 3 * mesh.tri[3 * hit.face + k]);
+    const l = THREE.Triangle.getBarycoord(hit.point, corner(0), corner(1), corner(2), new THREE.Vector3());
+    if (!l) return false;
+    const a = l.x * w.ab[6 * j] + l.y * w.ab[6 * j + 2] + l.z * w.ab[6 * j + 4];
+    const b = l.x * w.ab[6 * j + 1] + l.y * w.ab[6 * j + 3] + l.z * w.ab[6 * j + 5];
+    return Math.abs(a) <= p.size / 2 && Math.abs(b) <= heightOf(p) / 2;
+  }
   const { U, V } = basis(p);
   const d = hit.point.clone().sub(p.C);
   return Math.abs(d.dot(U)) <= p.size / 2 && Math.abs(d.dot(V)) <= heightOf(p) / 2 && Math.abs(d.dot(p.N)) <= p.depth;
@@ -869,7 +1031,7 @@ export function placeItem(item, { at = null } = {}) {
   }
   checkpoint();
   const p = newPlacement(item);
-  orient(p, hit.point, hit.normal, true);
+  orient(p, hit.point, hit.normal, true, hit.face);
   placements.push(p);
   selectedId = p.id;
   selectedItemId = item.id;
@@ -902,7 +1064,7 @@ function duplicate(p) {
   const { U } = basis(p);
   const off = p.C.clone().addScaledVector(U, p.size * 0.6).addScaledVector(p.N, p.depth);
   const hit = pickRay(off, p.N.clone().negate());
-  if (hit) orient(q, hit.point, hit.normal, false);
+  if (hit) orient(q, hit.point, hit.normal, false, hit.face);
   placements.push(q);
   selectedId = q.id;
   refresh();
@@ -912,7 +1074,8 @@ function duplicate(p) {
 
 const snapshotOf = (p) => ({
   id: p.id, itemId: p.itemId, C: p.C.toArray(), N: p.N.toArray(), U0: p.U0.toArray(), V0: p.V0.toArray(),
-  angle: p.angle, size: p.size, depth: p.depth, maxAngle: p.maxAngle, mirror: p.mirror, hidden: p.hidden,
+  tri: p.tri, angle: p.angle, size: p.size, depth: p.depth, maxAngle: p.maxAngle, mirror: p.mirror, wrap: p.wrap,
+  hidden: p.hidden,
 });
 let lastTag = null, lastTime = 0;
 // Call before a change. Changes with the same tag in quick succession (a slider drag, scrolling,
@@ -1030,12 +1193,21 @@ function syncControls() {
     if (document.activeElement !== $(num)) $(num).value = p[key];
   }
   $("dmirror").checked = p.mirror;
+  $("dwrap").checked = p.wrap;
+  $("dadvanced").hidden = p.wrap;  // depth and angle limit only apply to the straight projection
 }
 $("dmirror").addEventListener("change", () => {
   const p = selected();
   if (!p) return;
   checkpoint();
   p.mirror = $("dmirror").checked;
+  changed(p);
+});
+$("dwrap").addEventListener("change", () => {
+  const p = selected();
+  if (!p) return;
+  checkpoint();
+  p.wrap = $("dwrap").checked;
   changed(p);
 });
 $("faceview").addEventListener("click", () => selected() && faceCamera(selected()));
@@ -1133,7 +1305,7 @@ canvas.addEventListener("pointermove", (e) => {
         checkpoint();
         drag.moved = true;
       }
-      orient(drag.p, hit.point, hit.normal, false);
+      orient(drag.p, hit.point, hit.normal, false, hit.face);
       changed(drag.p);
     } else if (!ev.buttons) canvas.style.cursor = placementAt(hit) ? "grab" : "";
   });
@@ -1181,7 +1353,7 @@ function moveTileDrag(e) {
       d.p.overlay.renderOrder = placements.length;
       selectedId = d.p.id;
     }
-    orient(d.p, hit.point, hit.normal, true);
+    orient(d.p, hit.point, hit.normal, true, hit.face);
     updateOverlay(d.p);
     updateFrame();
   } else dropPreview();
@@ -1273,16 +1445,26 @@ async function bakeAll(onProgress = () => {}) {
     if (!paths.length) continue;
     const { U, V } = basis(p);
     const v3 = (v) => [v.x, v.y, v.z];
+    const decal = { C: v3(p.C), U: v3(U), V: v3(V), N: v3(p.N), size: p.size, depth: p.depth, cosMin: Math.cos((p.maxAngle * Math.PI) / 180) };
+    // Wrapped: the unfolding of the unpainted mesh, and which of its triangles each one of m is part of.
+    let from = {};
+    if (p.wrap) {
+      const w = wrapOf(p);
+      decal.wrap = { tris: w.tris, ab: w.ab };
+      if (m.orig) from = { orig: m.orig, origPos: mesh.pos, origTri: mesh.tri };
+    }
     const out = await call({
       type: "bake",
       pos: m.pos,
       tri: m.tri,
       fil: m.fil,
-      decal: { C: v3(p.C), U: v3(U), V: v3(V), N: v3(p.N), size: p.size, depth: p.depth, cosMin: Math.cos((p.maxAngle * Math.PI) / 180) },
+      decal,
       art: { key: `${item.id}:${item.version}:${fils.join(",")}`, viewBox: item.art.viewBox, paths },
+      ...from,
     });
     if (!(out.stats.split || out.stats.candidates)) missed++;
-    m = { pos: out.pos, tri: out.tri, fil: out.fil };
+    const orig = m.orig;
+    m = { pos: out.pos, tri: out.tri, fil: out.fil, orig: orig ? Uint32Array.from(out.src, (s) => orig[s]) : out.src };
   }
   return { mesh: m, filaments: list, missed };
 }
@@ -1364,6 +1546,10 @@ document.addEventListener("keydown", (e) => {
   else if (k === "m" || k === "M") {
     checkpoint();
     p.mirror = !p.mirror;
+    changed(p);
+  } else if (k === "w" || k === "W") {
+    checkpoint();
+    p.wrap = !p.wrap;
     changed(p);
   } else if (k === "c" || k === "C") faceCamera(p);
   else return;

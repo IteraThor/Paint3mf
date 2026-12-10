@@ -9,6 +9,10 @@
 // The decal is a planar projection along the surface normal N at its center C: a mesh point p maps
 // to artwork (SVG) coordinates x = cx + (p-C)·U * k, y = cy - (p-C)·V * k. Only triangles facing
 // the decal (normal within the angle limit) and within +-depth of its plane are painted.
+// Wrapped around edges (decal.wrap), the surface is unfolded instead (unfold.js): each triangle it
+// reaches comes with its corners' (a, b) in place of (p-C)·U, (p-C)·V, and only those are painted.
+// Coordinates are kept per triangle corner: across a seam of the unfolding the same vertex has
+// different ones in the triangles on either side.
 // Polygon clipping happens in integer coordinates (Clipper), 1 unit = 1e-6 of the artwork size.
 
 import ClipperLib from "../vendor/clipper.mjs";
@@ -436,7 +440,10 @@ const exArea = (list) => list.reduce((s, e) => s + polyArea(e.outer) - e.holes.r
 
 // --- Bake ----------------------------------------------------------------------------------
 
-export function bake({ pos, tri, fil, decal, art }) {
+// orig (wrapped decals): for each triangle, the triangle of the unpainted mesh (origPos, origTri)
+// it was cut from by earlier bakes, or null when tri is that mesh. decal.wrap.tris / .ab refer to
+// the unpainted mesh.
+export function bake({ pos, tri, fil, decal, art, orig = null, origPos = null, origTri = null }) {
   const t0 = performance.now();
   const { C, U, V, N, size, depth, cosMin } = decal;
   const vb = art.viewBox;
@@ -445,16 +452,56 @@ export function bake({ pos, tri, fil, decal, art }) {
   const R = buildRegions(art, MIN_FEATURE_MM * k * (1e6 / Math.max(vb[2], vb[3])));
   const nv = pos.length / 3, nt = tri.length / 3;
   const S = R.S;
+  const toX = (a) => Math.round((vb[2] / 2 + a * k) * S), toY = (b) => Math.round((vb[3] / 2 - b * k) * S);
 
-  // Per vertex: integer artwork coordinates and distance from the decal plane.
-  const X = new Float64Array(nv), Y = new Float64Array(nv), D = new Float64Array(nv);
-  for (let v = 0; v < nv; v++) {
-    const dx = pos[3 * v] - C[0], dy = pos[3 * v + 1] - C[1], dz = pos[3 * v + 2] - C[2];
-    const a = dx * U[0] + dy * U[1] + dz * U[2];
-    const b = dx * V[0] + dy * V[1] + dz * V[2];
-    X[v] = Math.round((vb[2] / 2 + a * k) * S);
-    Y[v] = Math.round((vb[3] / 2 - b * k) * S);
-    D[v] = dx * N[0] + dy * N[1] + dz * N[2];
+  // Per triangle corner: integer artwork coordinates. reach: the triangles the decal may paint.
+  const CX = new Float64Array(3 * nt), CY = new Float64Array(3 * nt);
+  const reach = new Uint8Array(nt);
+  if (decal.wrap) {
+    const { tris, ab } = decal.wrap;
+    const at = new Int32Array(orig ? origTri.length / 3 : nt).fill(-1);
+    for (let j = 0; j < tris.length; j++) at[tris[j]] = j;
+    for (let t = 0; t < nt; t++) {
+      const o = orig ? orig[t] : t, j = at[o];
+      if (j < 0) continue;
+      reach[t] = 1;
+      for (let m = 0; m < 3; m++) {
+        let a = ab[6 * j + 2 * m], b = ab[6 * j + 2 * m + 1];
+        if (orig) {
+          // A piece of the unpainted triangle: its corners from theirs.
+          const l = barycentric(origPos, origTri, o, pos, tri[3 * t + m]);
+          a = l[0] * ab[6 * j] + l[1] * ab[6 * j + 2] + l[2] * ab[6 * j + 4];
+          b = l[0] * ab[6 * j + 1] + l[1] * ab[6 * j + 3] + l[2] * ab[6 * j + 5];
+        }
+        CX[3 * t + m] = toX(a);
+        CY[3 * t + m] = toY(b);
+      }
+    }
+  } else {
+    // Per vertex: artwork coordinates and distance from the decal plane.
+    const X = new Float64Array(nv), Y = new Float64Array(nv), D = new Float64Array(nv);
+    for (let v = 0; v < nv; v++) {
+      const dx = pos[3 * v] - C[0], dy = pos[3 * v + 1] - C[1], dz = pos[3 * v + 2] - C[2];
+      X[v] = toX(dx * U[0] + dy * U[1] + dz * U[2]);
+      Y[v] = toY(dx * V[0] + dy * V[1] + dz * V[2]);
+      D[v] = dx * N[0] + dy * N[1] + dz * N[2];
+    }
+    for (let t = 0; t < nt; t++) {
+      const i0 = tri[3 * t], i1 = tri[3 * t + 1], i2 = tri[3 * t + 2];
+      for (let m = 0; m < 3; m++) {
+        CX[3 * t + m] = X[tri[3 * t + m]];
+        CY[3 * t + m] = Y[tri[3 * t + m]];
+      }
+      // Facing and depth.
+      const ax = pos[3 * i1] - pos[3 * i0], ay = pos[3 * i1 + 1] - pos[3 * i0 + 1], az = pos[3 * i1 + 2] - pos[3 * i0 + 2];
+      const bx = pos[3 * i2] - pos[3 * i0], by = pos[3 * i2 + 1] - pos[3 * i0 + 1], bz = pos[3 * i2 + 2] - pos[3 * i0 + 2];
+      const nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+      const nl = Math.hypot(nx, ny, nz);
+      if (nl === 0 || (nx * N[0] + ny * N[1] + nz * N[2]) / nl < cosMin) continue;
+      const dmin = Math.min(D[i0], D[i1], D[i2]), dmax = Math.max(D[i0], D[i1], D[i2]);
+      if (dmin > depth || dmax < -depth) continue;
+      reach[t] = 1;
+    }
   }
 
   const newPos = [];  // appended vertices (x, y, z)
@@ -477,28 +524,23 @@ export function bake({ pos, tri, fil, decal, art }) {
   let debug = null;  // pieces of triangle decal.debugTri (diagnostics)
 
   for (let t = 0; t < nt; t++) {
+    if (!reach[t]) continue;
     const i0 = tri[3 * t], i1 = tri[3 * t + 1], i2 = tri[3 * t + 2];
-    // Facing and depth.
-    const ax = pos[3 * i1] - pos[3 * i0], ay = pos[3 * i1 + 1] - pos[3 * i0 + 1], az = pos[3 * i1 + 2] - pos[3 * i0 + 2];
-    const bx = pos[3 * i2] - pos[3 * i0], by = pos[3 * i2 + 1] - pos[3 * i0 + 1], bz = pos[3 * i2 + 2] - pos[3 * i0 + 2];
-    const nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
-    const nl = Math.hypot(nx, ny, nz);
-    if (nl === 0 || (nx * N[0] + ny * N[1] + nz * N[2]) / nl < cosMin) continue;
-    const dmin = Math.min(D[i0], D[i1], D[i2]), dmax = Math.max(D[i0], D[i1], D[i2]);
-    if (dmin > depth || dmax < -depth) continue;
-    const x0 = Math.min(X[i0], X[i1], X[i2]), x1 = Math.max(X[i0], X[i1], X[i2]);
-    const y0 = Math.min(Y[i0], Y[i1], Y[i2]), y1 = Math.max(Y[i0], Y[i1], Y[i2]);
+    // This triangle's corners in artwork coordinates.
+    const TX = [CX[3 * t], CX[3 * t + 1], CX[3 * t + 2]], TY = [CY[3 * t], CY[3 * t + 1], CY[3 * t + 2]];
+    const x0 = Math.min(...TX), x1 = Math.max(...TX);
+    const y0 = Math.min(...TY), y1 = Math.max(...TY);
     if (x1 < bbox.x0 - margin || x0 > bbox.x1 + margin || y1 < bbox.y0 - margin || y0 > bbox.y1 + margin) continue;
-    const den = (X[i1] - X[i0]) * (Y[i2] - Y[i0]) - (X[i2] - X[i0]) * (Y[i1] - Y[i0]);
+    const den = (TX[1] - TX[0]) * (TY[2] - TY[0]) - (TX[2] - TX[0]) * (TY[1] - TY[0]);
     if (den === 0) continue;
     candidates++;
 
     // A sliver a few units thin (left by an earlier stamp) cannot be cut reliably: its points are
     // near more than one edge at once. Give it the color at its center instead.
     const longest = Math.max(
-      Math.hypot(X[i1] - X[i0], Y[i1] - Y[i0]), Math.hypot(X[i2] - X[i1], Y[i2] - Y[i1]), Math.hypot(X[i0] - X[i2], Y[i0] - Y[i2]));
+      Math.hypot(TX[1] - TX[0], TY[1] - TY[0]), Math.hypot(TX[2] - TX[1], TY[2] - TY[1]), Math.hypot(TX[0] - TX[2], TY[0] - TY[2]));
     if (Math.abs(den) / longest < 4) {
-      const c = { X: Math.round((X[i0] + X[i1] + X[i2]) / 3), Y: Math.round((Y[i0] + Y[i1] + Y[i2]) / 3) };
+      const c = { X: Math.round((TX[0] + TX[1] + TX[2]) / 3), Y: Math.round((TY[0] + TY[1] + TY[2]) / 3) };
       for (const f of R.fils) {
         let wind = 0;
         for (const p of gather(R, f, c.X, c.Y, c.X, c.Y)) if (Clipper.PointInPolygon(c, p) !== 0) wind += Clipper.Orientation(p) ? 1 : -1;
@@ -510,7 +552,7 @@ export function bake({ pos, tri, fil, decal, art }) {
       continue;
     }
 
-    const triPath = [[{ X: X[i0], Y: Y[i0] }, { X: X[i1], Y: Y[i1] }, { X: X[i2], Y: Y[i2] }]];
+    const triPath = [[{ X: TX[0], Y: TY[0] }, { X: TX[1], Y: TY[1] }, { X: TX[2], Y: TY[2] }]];
     const triArea = Math.abs(den) / 2;
     const pieces = [];
     let coveredArea = 0;
@@ -536,19 +578,18 @@ export function bake({ pos, tri, fil, decal, art }) {
     // Where pieces meet the triangle's edges their (rounded) points are put into the triangle's
     // outline too, else thin slivers would open along the edges.
     const ring = [];
-    const corners = [i0, i1, i2];
     for (let m = 0; m < 3; m++) {
-      const a = corners[m], b = corners[(m + 1) % 3];
-      ring.push({ X: X[a], Y: Y[a] });
-      const ex = X[b] - X[a], ey = Y[b] - Y[a], L2 = ex * ex + ey * ey, L = Math.sqrt(L2);
+      const ax = TX[m], ay = TY[m], bx = TX[(m + 1) % 3], by = TY[(m + 1) % 3];
+      ring.push({ X: ax, Y: ay });
+      const ex = bx - ax, ey = by - ay, L2 = ex * ex + ey * ey, L = Math.sqrt(L2);
       const along = [];
       const seen = new Set();
       for (const p of pieces)
         for (const r of [p.outer, ...p.holes])
           for (const pt of r) {
-            const u = ((pt.X - X[a]) * ex + (pt.Y - Y[a]) * ey) / L2;
+            const u = ((pt.X - ax) * ex + (pt.Y - ay) * ey) / L2;
             if (u * L < SNAP || (1 - u) * L < SNAP) continue;
-            if (Math.abs((pt.X - X[a]) * ey - (pt.Y - Y[a]) * ex) / L >= SNAP) continue;
+            if (Math.abs((pt.X - ax) * ey - (pt.Y - ay) * ex) / L >= SNAP) continue;
             const key = pt.X + "," + pt.Y;
             if (seen.has(key)) continue;
             seen.add(key);
@@ -563,16 +604,16 @@ export function bake({ pos, tri, fil, decal, art }) {
 
     // Local vertices for this triangle's pieces.
     const ids = [i0, i1, i2];
-    const len = [0, 1, 2].map((m) => Math.hypot(X[ids[(m + 2) % 3]] - X[ids[(m + 1) % 3]], Y[ids[(m + 2) % 3]] - Y[ids[(m + 1) % 3]]));
+    const len = [0, 1, 2].map((m) => Math.hypot(TX[(m + 2) % 3] - TX[(m + 1) % 3], TY[(m + 2) % 3] - TY[(m + 1) % 3]));
     const interior = new Map();  // "X,Y" -> lv
     const toLocal = (pt) => {
-      const px = pt.X - X[i0], py = pt.Y - Y[i0];
-      let b1 = (px * (Y[i2] - Y[i0]) - (X[i2] - X[i0]) * py) / den;
-      let b2 = ((X[i1] - X[i0]) * py - px * (Y[i1] - Y[i0])) / den;
+      const px = pt.X - TX[0], py = pt.Y - TY[0];
+      let b1 = (px * (TY[2] - TY[0]) - (TX[2] - TX[0]) * py) / den;
+      let b2 = ((TX[1] - TX[0]) * py - px * (TY[1] - TY[0])) / den;
       const b = [1 - b1 - b2, b1, b2];
       // Near a corner (the same test in every triangle around it, so they agree).
       for (let m = 0; m < 3; m++)
-        if (Math.hypot(pt.X - X[ids[m]], pt.Y - Y[ids[m]]) < SNAP) return { corner: m, v: ids[m], x: X[ids[m]], y: Y[ids[m]] };
+        if (Math.hypot(pt.X - TX[m], pt.Y - TY[m]) < SNAP) return { corner: m, v: ids[m], x: TX[m], y: TY[m] };
       // Near an edge: the nearest one (the edge opposite corner m).
       let m = -1, best = SNAP;
       for (let q = 0; q < 3; q++) {
@@ -580,10 +621,10 @@ export function bake({ pos, tri, fil, decal, art }) {
         if (d < best) (best = d), (m = q);
       }
       if (m >= 0) {
-        const ia = ids[(m + 1) % 3], ib = ids[(m + 2) % 3];
+        const ca = (m + 1) % 3, cb = (m + 2) % 3, ia = ids[ca], ib = ids[cb];
         // Parameter of the point's projection onto the edge a -> b.
-        const ex = X[ib] - X[ia], ey = Y[ib] - Y[ia];
-        const u = Math.min(1, Math.max(0, ((pt.X - X[ia]) * ex + (pt.Y - Y[ia]) * ey) / (ex * ex + ey * ey)));
+        const ex = TX[cb] - TX[ca], ey = TY[cb] - TY[ca];
+        const u = Math.min(1, Math.max(0, ((pt.X - TX[ca]) * ex + (pt.Y - TY[ca]) * ey) / (ex * ex + ey * ey)));
         const lo = Math.min(ia, ib), hi = Math.max(ia, ib);
         const s = hi === ib ? u : 1 - u;
         const key = edgeKey(ia, ib);
@@ -650,7 +691,7 @@ export function bake({ pos, tri, fil, decal, art }) {
       outSrc.push(t);
       continue;
     }
-    const tris = rebuild(t, tri, split.get(t), edgePts, edgeKey, X, Y, outFil[t]);
+    const tris = rebuild(t, tri, split.get(t), edgePts, edgeKey, CX, CY, outFil[t]);
     for (const [a, b, c, f] of tris) {
       outTri.push(a, b, c);
       outF.push(f);
@@ -686,12 +727,28 @@ export function bake({ pos, tri, fil, decal, art }) {
   };
 }
 
+// Barycentric coordinates of vertex v (of pos) in triangle o of (opos, otri), which it lies on.
+function barycentric(opos, otri, o, pos, v) {
+  const a = 3 * otri[3 * o], b = 3 * otri[3 * o + 1], c = 3 * otri[3 * o + 2];
+  const e0 = [opos[b] - opos[a], opos[b + 1] - opos[a + 1], opos[b + 2] - opos[a + 2]];
+  const e1 = [opos[c] - opos[a], opos[c + 1] - opos[a + 1], opos[c + 2] - opos[a + 2]];
+  const d = [pos[3 * v] - opos[a], pos[3 * v + 1] - opos[a + 1], pos[3 * v + 2] - opos[a + 2]];
+  const dot = (p, q) => p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+  const d00 = dot(e0, e0), d01 = dot(e0, e1), d11 = dot(e1, e1), d20 = dot(d, e0), d21 = dot(d, e1);
+  const den = d00 * d11 - d01 * d01;
+  if (!den) return [1, 0, 0];
+  const l1 = (d11 * d20 - d01 * d21) / den, l2 = (d00 * d21 - d01 * d20) / den;
+  return [1 - l1 - l2, l1, l2];
+}
+
 // Rebuild triangle t from its pieces (or whole, when only its edges gained points) so that
 // every point on its edges and every piece corner is a vertex of the triangles around it.
-function rebuild(t, tri, sp, edgePts, edgeKey, X, Y, wholeFil) {
+// CX, CY: artwork coordinates per triangle corner.
+function rebuild(t, tri, sp, edgePts, edgeKey, CX, CY, wholeFil) {
   const ids = [tri[3 * t], tri[3 * t + 1], tri[3 * t + 2]];
+  const X = [CX[3 * t], CX[3 * t + 1], CX[3 * t + 2]], Y = [CY[3 * t], CY[3 * t + 1], CY[3 * t + 2]];
   // Local vertex: {v, x, y, on: Map localEdge -> param} with local edge m from corner m to m+1.
-  const corners = ids.map((v, m) => ({ v, x: X[v], y: Y[v], on: new Map([[m, 0], [(m + 2) % 3, 1]]) }));
+  const corners = ids.map((v, m) => ({ v, x: X[m], y: Y[m], on: new Map([[m, 0], [(m + 2) % 3, 1]]) }));
   const edgeLists = [];  // localEdge -> [lv] sorted by param
   const byV = new Map(corners.map((c) => [c.v, c]));
   for (let m = 0; m < 3; m++) {
@@ -700,7 +757,8 @@ function rebuild(t, tri, sp, edgePts, edgeKey, X, Y, wholeFil) {
       const param = a < b ? p.s : 1 - p.s;
       let lv = byV.get(p.v);
       if (!lv) {
-        lv = { v: p.v, x: X[a] + (X[b] - X[a]) * param, y: Y[a] + (Y[b] - Y[a]) * param, on: new Map() };
+        const n = (m + 1) % 3;
+        lv = { v: p.v, x: X[m] + (X[n] - X[m]) * param, y: Y[m] + (Y[n] - Y[m]) * param, on: new Map() };
         byV.set(p.v, lv);
       }
       lv.on.set(m, param);
@@ -721,7 +779,7 @@ function rebuild(t, tri, sp, edgePts, edgeKey, X, Y, wholeFil) {
   if (!sp) {
     work.push([corners[0], corners[1], corners[2], wholeFil]);
   } else {
-    const sign = Math.sign((X[ids[1]] - X[ids[0]]) * (Y[ids[2]] - Y[ids[0]]) - (X[ids[2]] - X[ids[0]]) * (Y[ids[1]] - Y[ids[0]]));
+    const sign = Math.sign((X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]));
     // Snapping can merge neighboring points of a ring into one vertex: drop the repeats.
     const ring = (list) => {
       const r = [];
