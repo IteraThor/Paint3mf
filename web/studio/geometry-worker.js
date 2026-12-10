@@ -240,23 +240,33 @@ const netArea = (paths) => paths.reduce((s, p) => s + Clipper.Area(p), 0);
 let regionCache = { key: null, value: null };
 
 // minFeature: artwork detail finer than this (integer units) is dropped. Far below what a printer
-// can show, it would only make slivers.
+// can show, it would only make slivers. The outlines are simplified together (simplifyShared()),
+// so that shapes which share an outline still share it afterwards.
 function buildRegions(art, minFeature) {
   const cacheKey = art.key + "@" + Math.round(minFeature);
   if (regionCache.key === cacheKey) return regionCache.value;
   const vb = art.viewBox;
   const S = 1e6 / Math.max(vb[2], vb[3]);
+  const g = Math.max(1, Math.round(minFeature));
+  // Points on a grid of g (a run of points in one cell becomes one point).
+  const ringsOf = art.paths.map((p) => p.rings.map((r) => {
+    const ring = [];
+    for (let i = 0; i < r.length; i += 2) {
+      const X = Math.round(((r[i] - vb[0]) * S) / g) * g, Y = Math.round(((r[i + 1] - vb[1]) * S) / g) * g;
+      const last = ring[ring.length - 1];
+      if (!last || last.X !== X || last.Y !== Y) ring.push({ X, Y });
+    }
+    while (ring.length > 1 && ring[0].X === ring[ring.length - 1].X && ring[0].Y === ring[ring.length - 1].Y) ring.pop();
+    return ring;
+  }).filter((r) => r.length >= 3));
+  if (g > 1) simplifyShared(ringsOf.flat(), g);
   const norm = [];
-  for (const p of art.paths) {
-    const rings = p.rings.map((r) => {
-      const ring = [];
-      for (let i = 0; i < r.length; i += 2) ring.push({ X: Math.round((r[i] - vb[0]) * S), Y: Math.round((r[i + 1] - vb[1]) * S) });
-      return minFeature > 1 ? Clipper.CleanPolygon(ring, minFeature) : ring;
-    }).filter((r) => r.length >= 3);
+  art.paths.forEach((p, i) => {
+    const rings = ringsOf[i].filter((r) => r.length >= 3);
     const fill = p.rule === "evenodd" ? PolyFillType.pftEvenOdd : NONZERO;
     const paths = union(rings, fill);
     if (paths.length) norm.push({ fil: p.fil, paths });
-  }
+  });
   // Runs of consecutive paths with the same filament.
   const runs = [];
   for (const p of norm) {
@@ -337,6 +347,84 @@ function buildRegions(art, minFeature) {
   const value = { S, W, H, T, tiles, bbox, fils: [...regions.keys()] };
   regionCache = { key: cacheKey, value };
   return value;
+}
+
+// Simplify outlines (Douglas-Peucker, tolerance tol) without opening gaps between the shapes that
+// share them. Each outline is cut into chains at its junctions, the points where it meets more than
+// one other outline (where the points next to it are not just one before and one after). A chain
+// is simplified once, in a fixed direction, and every ring running along it gets that result, so
+// the shapes on either side keep the same points. (Simplifying each ring on its own, as
+// Clipper.CleanPolygon does, keeps different points on either side: on detailed artwork with thin
+// lines that opened gaps, painted in the model's color, and overlaps, painted in the wrong one.)
+// rings: [[{X, Y}]] closed, no point repeated next to itself; changed in place.
+function simplifyShared(rings, tol) {
+  const key = (p) => p.X + "," + p.Y;
+  const keys = rings.map((r) => r.map(key));
+  const nbrs = new Map();  // point -> the points next to it in any ring
+  keys.forEach((k) => {
+    for (let i = 0; i < k.length; i++) {
+      let s = nbrs.get(k[i]);
+      if (!s) nbrs.set(k[i], (s = new Set()));
+      s.add(k[(i + k.length - 1) % k.length]);
+      s.add(k[(i + 1) % k.length]);
+    }
+  });
+  const junction = (k) => nbrs.get(k).size !== 2;
+  const done = new Map();  // chain (first two points in its fixed direction) -> simplified points
+  const tol2 = tol * tol;
+  const dp = (pts) => {
+    // Iterative Douglas-Peucker; keeps both ends.
+    const keep = new Uint8Array(pts.length);
+    keep[0] = keep[pts.length - 1] = 1;
+    const stack = [[0, pts.length - 1]];
+    while (stack.length) {
+      const [a, b] = stack.pop();
+      const A = pts[a], B = pts[b];
+      const dx = B.X - A.X, dy = B.Y - A.Y, L2 = dx * dx + dy * dy;
+      let far = -1, farD = tol2;
+      for (let i = a + 1; i < b; i++) {
+        const P = pts[i];
+        const d2 = L2 ? ((P.X - A.X) * dy - (P.Y - A.Y) * dx) ** 2 / L2 : (P.X - A.X) ** 2 + (P.Y - A.Y) ** 2;
+        if (d2 > farD) (farD = d2), (far = i);
+      }
+      if (far < 0) continue;
+      keep[far] = 1;
+      stack.push([a, far], [far, b]);
+    }
+    return pts.filter((_, i) => keep[i]);
+  };
+  rings.forEach((ring, r) => {
+    const k = keys[r], n = ring.length;
+    let starts = [];
+    for (let i = 0; i < n; i++) if (junction(k[i])) starts.push(i);
+    if (!starts.length) {
+      // A ring that meets no other outline, or follows one all the way round: both start at the
+      // same point, the lowest.
+      let lo = 0;
+      for (let i = 1; i < n; i++) if (ring[i].X < ring[lo].X || (ring[i].X === ring[lo].X && ring[i].Y < ring[lo].Y)) lo = i;
+      starts = [lo];
+    }
+    const out = [];
+    for (let s = 0; s < starts.length; s++) {
+      const a = starts[s], b = s + 1 < starts.length ? starts[s + 1] : starts[0] + n;
+      const chain = [];
+      for (let i = a; i <= b; i++) chain.push(i % n);
+      // The fixed direction: from the end whose first two points sort lower.
+      const fwd = k[chain[0]] + "|" + k[chain[1]], bwd = k[chain[chain.length - 1]] + "|" + k[chain[chain.length - 2]];
+      const forward = fwd <= bwd;
+      let simple = done.get(forward ? fwd : bwd);
+      if (!simple) {
+        const pts = chain.map((i) => ring[i]);
+        if (!forward) pts.reverse();
+        simple = chain.length > 2 ? dp(pts) : pts;
+        done.set(forward ? fwd : bwd, simple);
+      }
+      const seq = forward ? simple : [...simple].reverse();
+      for (let i = 0; i < seq.length - 1; i++) out.push(seq[i]);  // the end is the next chain's start
+    }
+    ring.length = 0;
+    for (const p of out) ring.push({ X: p.X, Y: p.Y });
+  });
 }
 
 // Where two regions meet, both outlines must have the same vertices: a vertex of one lying inside
