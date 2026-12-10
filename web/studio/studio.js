@@ -287,7 +287,7 @@ function showHint() {
   el.textContent = !mesh ? ""
     : !library.length && !pendingTiles ? "Add artwork: use Add to Paint 3D in Vectorize, or drop images or SVGs here."
     : !placements.length ? "Drag artwork from the library onto the model, or double-click it."
-    : selected() ? "Drag to move it, a corner to resize it, the round handle to turn it. Del: remove."
+    : selected() ? "Drag to move it (Shift: stay on its plane), a corner to resize it, the round handle to turn it. Del: remove."
     : "Click artwork on the model to change it. Export when it looks right.";
 }
 
@@ -773,6 +773,7 @@ function newPlacement(item, src = null) {
     maxAngle: src?.maxAngle ?? 75,
     mirror: src?.mirror ?? false,
     wrap: src?.wrap ?? false,
+    flat: src?.flat ?? false,
     tri: src?.tri ?? -1,
     hidden: src?.hidden ?? false,
     wrapped: null,
@@ -1083,7 +1084,7 @@ function duplicate(p) {
 const snapshotOf = (p) => ({
   id: p.id, itemId: p.itemId, C: p.C.toArray(), N: p.N.toArray(), U0: p.U0.toArray(), V0: p.V0.toArray(),
   tri: p.tri, angle: p.angle, size: p.size, depth: p.depth, maxAngle: p.maxAngle, mirror: p.mirror, wrap: p.wrap,
-  hidden: p.hidden,
+  flat: p.flat, hidden: p.hidden,
 });
 let lastTag = null, lastTime = 0;
 // Call before a change. Changes with the same tag in quick succession (a slider drag, scrolling,
@@ -1202,6 +1203,7 @@ function syncControls() {
   }
   $("dmirror").checked = p.mirror;
   $("dwrap").checked = p.wrap;
+  $("dflat").checked = p.flat;
   $("dadvanced").hidden = p.wrap;  // depth and angle limit only apply to the straight projection
 }
 $("dmirror").addEventListener("change", () => {
@@ -1216,6 +1218,13 @@ $("dwrap").addEventListener("change", () => {
   if (!p) return;
   checkpoint();
   p.wrap = $("dwrap").checked;
+  changed(p);
+});
+$("dflat").addEventListener("change", () => {
+  const p = selected();
+  if (!p) return;
+  checkpoint();
+  p.flat = $("dflat").checked;
   changed(p);
 });
 $("faceview").addEventListener("click", () => selected() && faceCamera(selected()));
@@ -1298,7 +1307,9 @@ canvas.addEventListener(
     const p = placementAt(pick(e));
     if (!p) return;
     if (p.id !== selectedId) select(p.id);
-    drag = { id: e.pointerId, p, moved: false };
+    // Where on the artwork it was grabbed, so a drag on its plane does not jump to the pointer.
+    const hit0 = planeHit(p, e);
+    drag = { id: e.pointerId, p, moved: false, grab: hit0 ? hit0.sub(p.C) : new THREE.Vector3() };
     canvas.setPointerCapture(e.pointerId);
     e.stopImmediatePropagation();  // not an orbit
     canvas.style.cursor = "grabbing";
@@ -1307,6 +1318,22 @@ canvas.addEventListener(
 );
 function pick(e) {
   return pickClient(e.clientX, e.clientY);
+}
+// Where the pointer's ray meets the plane a placement lies on (null when parallel or behind).
+function planeHit(p, e) {
+  const r = renderer.domElement.getBoundingClientRect();
+  camera.updateMatrixWorld();
+  raycaster.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), camera);
+  return raycaster.ray.intersectPlane(new THREE.Plane().setFromNormalAndCoplanarPoint(p.N, p.C), new THREE.Vector3());
+}
+// Move a placement within its own plane: direction and up stay as they are. The triangle under
+// the new center is kept when there is one on the plane (a wrap starts from it), else the old one.
+function slideOnPlane(p, point, e) {
+  p.C.copy(point);
+  const hit = pick(e);
+  if (hit && Math.abs(hit.point.clone().sub(point).dot(p.N)) < 1e-3 * (1 + p.size) && hit.normal.dot(p.N) > 0.999) {
+    p.tri = hit.face;
+  }
 }
 let moveQueued = null;
 canvas.addEventListener("pointermove", (e) => {
@@ -1317,16 +1344,24 @@ canvas.addEventListener("pointermove", (e) => {
   requestAnimationFrame(() => {
     const ev = moveQueued;
     moveQueued = null;
-    const hit = pick(ev);
     if (drag) {
-      if (!hit) return;
+      // Kept on its plane (or Shift held): slide along the plane it is on, over holes and gaps,
+      // instead of jumping to whatever surface is under the pointer.
+      const flat = drag.p.flat !== ev.shiftKey;
+      const hit = flat ? null : pick(ev);
+      const onPlane = flat ? planeHit(drag.p, ev) : null;
+      if (!hit && !onPlane) return;
       if (!drag.moved) {
         checkpoint();
         drag.moved = true;
       }
-      orient(drag.p, hit.point, hit.normal, false, hit.face);
+      if (onPlane) slideOnPlane(drag.p, onPlane.sub(drag.grab), ev);
+      else orient(drag.p, hit.point, hit.normal, false, hit.face);
       changed(drag.p);
-    } else if (!ev.buttons) canvas.style.cursor = placementAt(hit) ? "grab" : "";
+      return;
+    }
+    const hit = pick(ev);
+    if (!ev.buttons) canvas.style.cursor = placementAt(hit) ? "grab" : "";
   });
 });
 canvas.addEventListener("pointerup", (e) => {
@@ -1752,6 +1787,7 @@ document.addEventListener("keydown", (e) => {
   else if (k === "e" || k === "E") setValue(p, "angle", p.angle + (e.shiftKey ? 1 : 15), `key-angle:${p.id}`);
   else if (k === "m" || k === "M") toggle(p, "mirror");
   else if (k === "w" || k === "W") toggle(p, "wrap");
+  else if (k === "l" || k === "L") toggle(p, "flat");
   else if (k === "c" || k === "C") faceCamera(p);
   else return;
   e.preventDefault();
