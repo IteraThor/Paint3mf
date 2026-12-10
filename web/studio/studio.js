@@ -266,7 +266,14 @@ function fitCamera() {
   const center = box.getCenter(new THREE.Vector3());
   const r = Math.max(size.x, size.y, size.z, 1);
   controls.target.copy(center);
-  camera.position.copy(center).add(new THREE.Vector3(0.9, -1.25, 0.85).multiplyScalar(r * 1.35));
+  // IT2 parts (flat rings): from above, tipped 20° toward the front, +Y up on screen.
+  // Far enough that the part takes about two thirds of the view's height or width, whichever is less.
+  if (it2) {
+    const tanV = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)), tanH = tanV * camera.aspect;
+    const dist = (Math.max(size.x, size.y) * 0.76) / Math.min(tanV, tanH);
+    camera.position.copy(center).add(new THREE.Vector3(0, -0.34, 0.94).multiplyScalar(dist));
+  }
+  else camera.position.copy(center).add(new THREE.Vector3(0.9, -1.25, 0.85).multiplyScalar(r * 1.35));
   camera.near = r / 500;
   camera.far = r * 100;
   camera.updateProjectionMatrix();
@@ -336,7 +343,8 @@ async function readStep(buffer) {
   }
 }
 
-async function loadModel(file) {
+// turn: degrees to turn the model clockwise seen from above, about its center (IT2 parts).
+async function loadModel(file, turn = 0) {
   const ext = (file.name.match(/\.([^.]+)$/) || [])[1]?.toLowerCase();
   if (!["stl", "step", "stp"].includes(ext)) {
     toast("Please choose an STL or STEP (.step, .stp) file.", { error: true });
@@ -361,6 +369,14 @@ async function loadModel(file) {
     }
     const shift = [-(min[0] + max[0]) / 2, -(min[1] + max[1]) / 2, -min[2]];
     for (let i = 0; i < pos.length; i++) pos[i] += shift[i % 3];
+    if (turn) {
+      const c = Math.cos((turn * Math.PI) / 180), s = Math.sin((turn * Math.PI) / 180);
+      for (let i = 0; i < pos.length; i += 3) {
+        const x = pos[i], y = pos[i + 1];
+        pos[i] = x * c + y * s;
+        pos[i + 1] = y * c - x * s;
+      }
+    }
     mesh = { pos, tri, fil: new Uint8Array(tri.length / 3).fill(1) };
     meshSurface = null;
     meshGen++;
@@ -1334,6 +1350,9 @@ function updateButtons() {
 
 // Everything after a change to the placements or the library.
 function refresh() {
+  // Texts always paint over the textures, whatever got there first (stable: each keeps its order).
+  if (placements.some((p, i) => p.slot !== "text" && placements.slice(0, i).some((q) => q.slot === "text")))
+    placements = [...placements.filter((p) => p.slot !== "text"), ...placements.filter((p) => p.slot === "text")];
   placements.forEach((p, i) => {
     p.overlay.renderOrder = i + 1;
     updateOverlay(p);
@@ -1870,14 +1889,15 @@ export function setIt2() {
   refresh();
 }
 
-// Opens one of the models that come with the page. True when it is open.
-export async function loadModelUrl(url, name) {
+// Opens one of the models that come with the page, turned turn degrees clockwise seen from
+// above. True when it is open.
+export async function loadModelUrl(url, name, turn = 0) {
   try {
     busy("Loading model…");
     const res = await fetch(url);
     if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
     const buffer = await res.arrayBuffer();
-    await loadModel(new File([buffer], name));
+    await loadModel(new File([buffer], name), turn);
   } catch (err) {
     busy(null);
     say(`Could not load the model: ${err.message}`, true);
@@ -1895,15 +1915,34 @@ export function setAreas(list, current = list[0]) {
 
 // Boxes drawn next to the model to show what sits around it (not part of the model, not
 // exported, not clickable): [{x, y, z, w, d, h, angle}] in mm, centered on (x, y, z), w along
-// the ring, d outward, turned angle degrees clockwise from +Y.
+// the ring, d outward, turned angle degrees clockwise from +Y. Or a flat picture:
+// {canvas, x, y, z, size, angle}.
 const guides = new THREE.Group();
 scene.add(guides);
-const guideFill = new THREE.MeshBasicMaterial({ color: 0xd63cd6, transparent: true, opacity: 0.25, depthWrite: false });
-const guideEdge = new THREE.LineBasicMaterial({ color: 0xd63cd6 });
+const guideFill = new THREE.MeshBasicMaterial({ color: 0x8a7f8a, transparent: true, opacity: 0.08, depthWrite: false });
+const guideEdge = new THREE.LineBasicMaterial({ color: 0x8a7f8a, transparent: true, opacity: 0.35 });
 export function setGuides(list) {
-  for (const c of guides.children) c.geometry.dispose();
+  for (const c of guides.children) {
+    c.geometry.dispose();
+    if (c.userData.own) {
+      c.material.map.dispose();
+      c.material.dispose();
+    }
+  }
   guides.clear();
   for (const g of list) {
+    if (g.canvas) {
+      // A picture lying flat (facing up), size × size mm, its top turned angle degrees clockwise from +Y.
+      const map = new THREE.CanvasTexture(g.canvas);
+      map.colorSpace = THREE.SRGBColorSpace;
+      map.anisotropy = renderer.capabilities.getMaxAnisotropy();
+      const o = new THREE.Mesh(new THREE.PlaneGeometry(g.size, g.size), new THREE.MeshBasicMaterial({ map, transparent: true, depthWrite: false }));
+      o.userData.own = true;
+      o.position.set(g.x, g.y, g.z);
+      o.rotation.z = -THREE.MathUtils.degToRad(g.angle);
+      guides.add(o);
+      continue;
+    }
     const box = new THREE.BoxGeometry(g.w, g.d, g.h);
     const fill = new THREE.Mesh(box, guideFill);
     const edge = new THREE.LineSegments(new THREE.EdgesGeometry(box), guideEdge);
@@ -1985,6 +2024,7 @@ function onArea(item, area, slot = null) {
 //
 // putText(id, t): t = {name, svg, thumb, spec, from, to} drawn for the area (from / to: the angles
 // each copy covers, see it2/text.js), and angle: its turn when it is new; null takes it off.
+// base: colors in it that go to the model's own filament unless changed (the text's mask).
 export function putText(id, t) {
   const area = currentArea;
   if (!mesh || !area) return;
@@ -2007,9 +2047,11 @@ export function putText(id, t) {
     // Colors the text no longer uses drop their filament choice.
     for (const hex of Object.keys(item.map)) if (!art.colors.some((c) => c.hex === hex)) delete item.map[hex];
     Object.assign(item, fields);
+    for (const hex of t.base || []) if (item.map[hex] === undefined) item.map[hex] = "base";
     item.version++;
   } else {
     item = { id: uid(), key: `text:${id}`, group: "", created: Date.now(), map: {}, source: null, rev: 0, version: 1, thumbUrl: "", texture: null, preset: true, textFor: id, ...fields };
+    for (const hex of t.base || []) item.map[hex] = "base";
     library.push(item);
   }
   checkpoint(`text:${id}`);

@@ -311,10 +311,17 @@ const areaOf = (paths) => paths.reduce((s, p) => s + Clipper.Area(p), 0) / UM / 
 // (mm the letters were thickened by to print), thin (share of the letters still too thin to print,
 // left out), from / to (the angles, degrees
 // clockwise from the top, each copy covers: from[i]..to[i])}.
+const STROKE = 0.8;  // mm: two lines of a 0.4 mm nozzle
+const MASK = 2;  // mm the mask reaches past the letters (or their stroke)
+// The mask's color in the SVG: painted in the model's own filament (the studio maps it to the
+// base), so no texture shows under and around the text.
+export const MASK_HEX = "#fe01fe";
+
 export function ringText(rIn, rOut, spec) {
   const g = new Geo(Math.ceil(2 * (rOut + OVER + 2)) / 2, rIn, rOut);
-  const room = g.band - 1.2;  // the letters stay 0.6 mm inside the face
-  let s = { height: 7, spacing: 0, offset: 0, copies: 1, flip: false, color: INK, font: "line", ...spec };
+  let s = { height: 7, spacing: 0, offset: 0, copies: 1, flip: false, color: INK, font: "line", stroke: false, strokeColor: "#ffffff", mask: false, ...spec };
+  const sw = s.stroke ? STROKE : 0;
+  const room = g.band - 1.2 - 2 * sw;  // the letters (and their stroke) stay 0.6 mm inside the face
   const lf = lineFont(s.font);
   const draw = (sp) => (lf ? lineText(sp, lf) : fontText(sp));
   let t = draw(s);
@@ -347,24 +354,33 @@ export function ringText(rIn, rOut, spec) {
       break;
     }
   }
-  const half = (g.band / 2) * UM;
-  shape = intersect(shape, [[{ X: -half, Y: -1e9 }, { X: -half, Y: 1e9 }, { X: half, Y: 1e9 }, { X: half, Y: -1e9 }]]);
+  const half = (g.band / 2) * UM, band = [[{ X: -half, Y: -1e9 }, { X: -half, Y: 1e9 }, { X: half, Y: 1e9 }, { X: half, Y: -1e9 }]];
+  // The stroke: the letters grown by its width (holes too small to print filled in), painted
+  // under them, so only the ring around them shows.
+  const outline = sw ? intersect(closeGaps(grow(shape, sw), 0.2), band) : [];
+  // The mask: one rounded patch over the letters and MASK mm around them, the gaps between
+  // the letters filled in.
+  const mw = s.mask ? sw + MASK : 0;
+  const patch = mw ? intersect(closeGaps(grow(shape, mw), 4), band) : [];
+  shape = intersect(shape, band);
   const len = 2 * Math.PI * g.mid, n = Math.max(1, Math.round(s.copies));
   const span = b.x1 - b.x0;
-  const all = [];
+  const all = [], rim = [], under = [];
   for (let c = 0; c < n; c++) {
     const du = Math.round(((c * len) / n) * UM);
     for (const p of shape) all.push(p.map(({ X, Y }) => ({ X, Y: Y + du })));
-    const mid = (c * 360) / n, half = ((span / 2 / g.mid) * 180) / Math.PI;
+    for (const p of outline) rim.push(p.map(({ X, Y }) => ({ X, Y: Y + du })));
+    for (const p of patch) under.push(p.map(({ X, Y }) => ({ X, Y: Y + du })));
+    const mid = (c * 360) / n, half = (((span / 2 + Math.max(sw, mw)) / g.mid) * 180) / Math.PI;
     res.from.push(mid - half);
     res.to.push(mid + half);
   }
   return {
     ...res,
-    ...svgOf(g, all.length ? uvPaths(g, all) : "", s.color, Math.min(span, len / 2)),
+    ...svgOf(g, all.length ? uvPaths(g, all) : "", s.color, Math.min(span + 2 * Math.max(sw, mw), len / 2), rim.length ? uvPaths(g, rim) : "", s.strokeColor, under.length ? uvPaths(g, under) : ""),
     empty: !all.length,
     offset: off,
-    fits: n * (span + 1.5) <= len,
+    fits: n * (span + 2 * sw + 1.5) <= len,
     thin,
     thicker,
   };
@@ -384,9 +400,11 @@ function bounds(paths) {
 }
 
 // The SVG for the whole ring, and the tile: the first copy (on the top of the ring).
-function svgOf(g, d, color, span = 0) {
+// stroke: the outline under the letters (its color strokeColor), mask: the patch under both
+// (MASK_HEX), when there are.
+function svgOf(g, d, color, span = 0, stroke = "", strokeColor = "", mask = "") {
   const size = 2 * g.c;
-  const body = d ? `<path fill="${color}" d="${d}"/>` : "";
+  const body = (d && mask ? `<path fill="${MASK_HEX}" d="${mask}"/>` : "") + (d && stroke ? `<path fill="${strokeColor}" d="${stroke}"/>` : "") + (d ? `<path fill="${color}" d="${d}"/>` : "");
   const svg = (vb) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${vb}">${body}</svg>`;
   const s = Math.min(size, Math.max(g.band * 2.4, span + g.band));
   const vb = [g.c - s / 2, g.c - g.mid - s / 2, s, s].map((v) => v.toFixed(2)).join(" ");

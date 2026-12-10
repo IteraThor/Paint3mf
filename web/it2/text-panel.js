@@ -3,11 +3,11 @@
 // their own). The texts are placements in Paint 3D (studio.putText); this panel edits them and
 // keeps them per part and area for the next visit.
 
-import { ringText, LINE_FONTS, fontGroups, foldVariants, fontAvailable, IT2_FONT, loadIt2Font } from "./text.js";
+import { ringText, MASK_HEX, LINE_FONTS, fontGroups, foldVariants, fontAvailable, IT2_FONT, loadIt2Font } from "./text.js";
 
 const $ = (id) => document.getElementById(id);
 const KEY = "it2.texts";
-const DEFAULT = { text: "", font: IT2_FONT, bold: true, italic: false, height: 7, spacing: 0, offset: 0, copies: 1, flip: false, color: "#111111" };
+const DEFAULT = { text: "", font: IT2_FONT, bold: true, italic: false, height: 7, spacing: 0, offset: 0, copies: 1, flip: false, color: "#111111", stroke: false, strokeColor: "#ffffff", mask: false };
 const isLine = (font) => LINE_FONTS.some((f) => f.id === font);
 const fontName = (font) => LINE_FONTS.find((f) => f.id === font)?.name || (font === IT2_FONT ? "Adventor (Avant Garde)" : font);
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`);
@@ -28,7 +28,7 @@ export function textPanel(studio) {
   const el = {
     list: $("textlist"), count: $("textcount"), add: $("textadd"), ed: $("texted"), text: $("ttext"), q: $("tfontq"), fonts: $("tfontlist"),
     local: $("tfontlocal"), file: $("tfontfile"), input: $("tfontinput"), bold: $("tbold"), italic: $("titalic"), flip: $("tflip"),
-    color: $("tcolor"), hint: $("thint"),
+    color: $("tcolor"), stroke: $("tstroke"), strokeColor: $("tstrokecolor"), mask: $("tmask"), hint: $("thint"),
   };
   const sliders = { height: ["th", "thn"], spacing: ["tsp", "tspn"], offset: ["toff", "toffn"], copies: ["tcopies", "tcopiesn"] };
   const pos = [$("tpos"), $("tposn")];
@@ -44,7 +44,8 @@ export function textPanel(studio) {
   // --- The fields ------------------------------------------------------------------------------
 
   const read = () => {
-    const spec = { text: el.text.value, font, bold: el.bold.checked, italic: el.italic.checked, flip: el.flip.checked, color: el.color.value };
+    const spec = { text: el.text.value, font, bold: el.bold.checked, italic: el.italic.checked, flip: el.flip.checked, color: el.color.value,
+      stroke: el.stroke.checked, strokeColor: el.strokeColor.value, mask: el.mask.checked };
     for (const [k, [, num]] of Object.entries(sliders)) spec[k] = Number($(num).value) || 0;
     spec.height = Math.max(1, spec.height || DEFAULT.height);
     spec.copies = Math.max(1, Math.round(spec.copies));
@@ -58,6 +59,9 @@ export function textPanel(studio) {
     el.italic.checked = s.italic;
     el.flip.checked = s.flip;
     el.color.value = s.color;
+    el.stroke.checked = s.stroke;
+    el.strokeColor.value = s.strokeColor;
+    el.mask.checked = s.mask;
     for (const [k, [range, num]] of Object.entries(sliders)) $(range).value = $(num).value = s[k];
     pos[0].value = pos[1].value = Math.round(t.angle);
     styleFields();
@@ -68,6 +72,7 @@ export function textPanel(studio) {
   function styleFields() {
     const line = isLine(font);
     el.bold.disabled = el.italic.disabled = line;
+    el.strokeColor.disabled = !el.stroke.checked;
     el.bold.parentElement.title = el.italic.parentElement.title = line ? "The IT2 Line fonts come in their own weights" : "";
     Object.assign(el.text.style, css({ font, bold: el.bold.checked, italic: el.italic.checked }));
   }
@@ -82,7 +87,7 @@ export function textPanel(studio) {
     if (!area || area.kind !== "ring") return false;
     const made = ringText(area.rIn, area.rOut, spec);
     if (made.empty) return false;
-    studio.putText(id, { name: `Text “${spec.text.trim()}”`, svg: made.svg, thumb: made.thumb, spec, from: made.from, to: made.to, angle });
+    studio.putText(id, { name: `Text “${spec.text.trim()}”`, svg: made.svg, thumb: made.thumb, spec, from: made.from, to: made.to, angle, base: [MASK_HEX] });
     return made;
   }
   function edit() {
@@ -109,7 +114,7 @@ export function textPanel(studio) {
     timer = setTimeout(edit, 160);
   };
   el.text.addEventListener("input", later);
-  for (const x of [el.bold, el.italic, el.flip, el.color]) x.addEventListener("input", edit);
+  for (const x of [el.bold, el.italic, el.flip, el.color, el.stroke, el.strokeColor, el.mask]) x.addEventListener("input", edit);
   for (const [range, num] of Object.values(sliders)) {
     $(range).addEventListener("input", () => (($(num).value = $(range).value), later()));
     $(num).addEventListener("input", () => (($(range).value = $(num).value), later()));

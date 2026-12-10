@@ -288,7 +288,12 @@
                   <input id="tposn" type="number" min="-180" max="180" step="1"><span class="unit">°</span></label>
                 <label class="slider" title="The text this many times, evenly around the ring"><span>Copies</span><input id="tcopies" type="range" min="1" max="12" step="1">
                   <input id="tcopiesn" type="number" min="1" max="24" step="1"><span class="unit">×</span></label>
-                <label class="check" title="Text color (its filament)"><input id="tcolor" type="color" value="#111111"> Color</label>
+                <div class="row">
+                  <label class="check" title="Text color (its filament)"><input id="tcolor" type="color" value="#111111"> Color</label>
+                  <label class="check" title="A 0.8 mm outline around the letters, in its own color (its own filament)"><input id="tstroke" type="checkbox"> Stroke</label>
+                  <input id="tstrokecolor" type="color" value="#ffffff" title="Stroke color (its filament)" aria-label="Stroke color">
+                  <label class="check" title="No texture under the text or 2 mm around it: the model's own filament there"><input id="tmask" type="checkbox"> Mask</label>
+                </div>
                 <p id="thint" class="panel-hint"></p>
               </div>
             </div>
