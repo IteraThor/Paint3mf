@@ -1319,4 +1319,12 @@ for (const sec of document.querySelectorAll("details.sec[data-sec]")) {
 
 startWorker();
 setView(prefs.get("view", "side"));
-loadStudio();
+// …/#it2: the IteraThor IT2 workspace, Paint 3D alone with the IT2 parts (it2/it2.js).
+const IT2 = location.hash === "#it2";
+addEventListener("hashchange", () => {
+  if ((location.hash === "#it2") !== IT2) location.reload();
+});
+if (IT2) {
+  setArea("paint");
+  Promise.all([loadStudio(), import("./it2/it2.js")]).then(([mod, it2]) => mod && it2.start(mod));
+} else loadStudio();

@@ -6,6 +6,7 @@
   <title>Paint3MF</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M4 26 L16 4 L28 26 Z' fill='%23e8590c'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="style.css">
+  <script>if (location.hash === "#it2") document.documentElement.classList.add("it2");  // IteraThor IT2 workspace (it2/it2.js)</script>
   <script type="importmap">
     { "imports": { "three": "./vendor/three/three.module.js" } }
   </script>
@@ -191,6 +192,8 @@
       <header class="area-head">
         <span class="stepnum" aria-hidden="true">2</span>
         <h2 id="paint-title">Paint 3D</h2>
+        <select id="it2model" class="it2-only it2-select" aria-label="IT2 part" title="IT2 part"></select>
+        <select id="it2area" class="it2-only it2-select" aria-label="Area to paint" title="Area to paint" hidden></select>
         <div class="file-meta">
           <span id="modelname" class="fname"></span>
           <span id="modelinfo" class="dim"></span>

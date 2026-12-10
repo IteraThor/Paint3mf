@@ -52,6 +52,13 @@ let redoStack = [];
 // Set by the vectorizer (app.js), see connect().
 let vector = { getSvg: async () => null, revision: () => 0, linkedId: () => null, link: () => {}, edit: () => {} };
 
+// IT2 mode (#it2, it2/it2.js): textures made for a known part's areas instead of the library.
+// Texture items are library items with preset: true (not saved, shown only in IT2 mode); a
+// placement with an area (its id) sits exactly on that area and is not moved or resized by hand.
+let it2 = false;
+let areas = [];  // the model's areas: {id, name, kind: "ring", z, rIn, rOut}
+let currentArea = null;
+
 const byId = (id) => library.find((i) => i.id === id);
 const selected = () => placements.find((p) => p.id === selectedId) || null;
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`);
@@ -285,6 +292,7 @@ function showHint() {
   const el = $("studiostatus");
   el.classList.remove("error");
   el.textContent = !mesh ? ""
+    : it2 ? (selected()?.area ? "Turn it with the Rotation slider or Q / E. Pick another texture to swap it." : `Pick a texture for the ${currentArea?.name.toLowerCase() || "part"}.`)
     : !library.length && !pendingTiles ? "Add artwork: use Add to Paint 3D in Vectorize, or drop images or SVGs here."
     : !placements.length ? "Drag artwork from the library onto the model, or double-click it."
     : selected() ? "Drag to move it (Shift: stay on its plane), a corner to resize it, the round handle to turn it. Del: remove."
@@ -396,7 +404,7 @@ const colorOf = (item) => (hex) => {
 };
 
 function drawThumb(item) {
-  item.thumbUrl = drawArt(item.art, colorOf(item), THUMB_SIZE).toDataURL();
+  item.thumbUrl = drawArt(item.thumbArt || item.art, colorOf(item), THUMB_SIZE).toDataURL();
 }
 
 // The big texture an overlay samples; only items on the model have one.
@@ -429,6 +437,7 @@ function dropUnusedTextures() {
 }
 
 function persist(item) {
+  if (item.preset) return;
   store.save({ id: item.id, name: item.name, svg: item.svg, created: item.created, map: item.map, source: item.source });
 }
 
@@ -523,12 +532,13 @@ export function setPending(n, text = "Vectorizing…") {
 }
 
 function renderLibrary() {
-  const tiles = library.map((item) => {
+  const shown = library.filter((item) => !!item.preset === it2);
+  const tiles = shown.map((item) => {
     const uses = placements.filter((p) => p.itemId === item.id).length;
     const b = document.createElement("button");
     b.type = "button";
     b.className = `tile${item.id === selectedItemId ? " on" : ""}`;
-    b.title = `${item.name}: drag onto the model, or double-click`;
+    b.title = item.preset ? `${item.name}: click to put it on the ${currentArea?.name.toLowerCase() || "part"}` : `${item.name}: drag onto the model, or double-click`;
     b.innerHTML = `<span class="thumb checker"><img alt="" draggable="false"></span><span class="tname"></span>${uses ? `<span class="uses" title="On the model ${uses}×">${uses}</span>` : ""}`;
     b.querySelector("img").src = item.thumbUrl;
     b.querySelector(".tname").textContent = item.name;
@@ -536,6 +546,10 @@ function renderLibrary() {
     if (item.id === flash.id && since < FLASH_MS) {
       b.classList.add("flash");
       b.style.animationDelay = `${-since}ms`;
+    }
+    if (item.preset) {
+      b.addEventListener("click", () => applyToArea(item));
+      return b;
     }
     b.addEventListener("click", () => selectItem(item.id));
     b.addEventListener("dblclick", () => placeItem(item));
@@ -550,7 +564,7 @@ function renderLibrary() {
     tiles.push(b);
   }
   $("libgrid").replaceChildren(...tiles, $("libadd"));
-  $("libcount").textContent = library.length ? String(library.length) : "";
+  $("libcount").textContent = shown.length ? String(shown.length) : "";
   renderDetail();
 }
 
@@ -774,6 +788,7 @@ function newPlacement(item, src = null) {
     mirror: src?.mirror ?? false,
     wrap: src?.wrap ?? false,
     flat: src?.flat ?? false,
+    area: src?.area ?? null,
     tri: src?.tri ?? -1,
     hidden: src?.hidden ?? false,
     wrapped: null,
@@ -914,7 +929,7 @@ function syncWrap(p) {
 
 function updateFrame() {
   const p = selected();
-  const shown = !!(p && mesh && !p.hidden);
+  const shown = !!(p && mesh && !p.hidden && !p.area);  // on an area the texture shows where it is
   frame.visible = shown;
   frame.material = shown && p.wrap ? frameFaintMat : frameMat;
   wrapFrame.visible = shown && p.wrap;
@@ -1084,7 +1099,7 @@ function duplicate(p) {
 const snapshotOf = (p) => ({
   id: p.id, itemId: p.itemId, C: p.C.toArray(), N: p.N.toArray(), U0: p.U0.toArray(), V0: p.V0.toArray(),
   tri: p.tri, angle: p.angle, size: p.size, depth: p.depth, maxAngle: p.maxAngle, mirror: p.mirror, wrap: p.wrap,
-  flat: p.flat, hidden: p.hidden,
+  flat: p.flat, area: p.area, hidden: p.hidden,
 });
 let lastTag = null, lastTime = 0;
 // Call before a change. Changes with the same tag in quick succession (a slider drag, scrolling,
@@ -1158,7 +1173,7 @@ function renderLayers() {
   );
   $("placecount").textContent = placements.length ? String(placements.length) : "";
   $("layershint").hidden = placements.length > 0;
-  $("layershint").textContent = !mesh ? "Open a model first." : library.length ? "Drag artwork from the library onto the model." : "Add artwork to the library first.";
+  $("layershint").textContent = !mesh ? "Open a model first." : it2 ? "Pick a texture above." : library.length ? "Drag artwork from the library onto the model." : "Add artwork to the library first.";
   const p = selected();
   $("placectl").hidden = !p;
   if (p) {
@@ -1205,6 +1220,7 @@ function syncControls() {
   $("dwrap").checked = p.wrap;
   $("dflat").checked = p.flat;
   $("dadvanced").hidden = p.wrap;  // depth and angle limit only apply to the straight projection
+  $("placectl").classList.toggle("locked", !!p.area);  // on an area: only rotation and mirror
 }
 $("dmirror").addEventListener("change", () => {
   const p = selected();
@@ -1307,6 +1323,7 @@ canvas.addEventListener(
     const p = placementAt(pick(e));
     if (!p) return;
     if (p.id !== selectedId) select(p.id);
+    if (p.area) return;  // sits on its area: orbit as usual
     // Where on the artwork it was grabbed, so a drag on its plane does not jump to the pointer.
     const hit0 = planeHit(p, e);
     drag = { id: e.pointerId, p, moved: false, grab: hit0 ? hit0.sub(p.C) : new THREE.Vector3() };
@@ -1460,7 +1477,7 @@ viewport.addEventListener(
   "wheel",
   (e) => {
     const p = selected();
-    if (!(e.shiftKey || e.altKey) || !p || !mesh) return;
+    if (!(e.shiftKey || e.altKey) || !p || !mesh || (p.area && !e.altKey)) return;
     e.preventDefault();
     e.stopPropagation();  // not a zoom
     const d = e.deltaY || e.deltaX;
@@ -1501,7 +1518,7 @@ const putAt = (el, x, y) => (el.style.transform = `translate(${x}px, ${y}px)`);
 
 function updateGizmo() {
   const p = selected();
-  const c = p && mesh && !p.hidden && !tileDrag ? toScreen(p.C) : null;
+  const c = p && mesh && !p.hidden && !tileDrag && !p.area ? toScreen(p.C) : null;
   gizmo.hidden = !c?.ok;
   if (gizmo.hidden) return;
   const hw = p.size / 2, hh = heightOf(p) / 2;
@@ -1766,7 +1783,7 @@ document.addEventListener("keydown", (e) => {
     if (kl === "z" && !e.shiftKey) undo();
     else if (kl === "y" || (kl === "z" && e.shiftKey)) redo();
     else if (kl === "s" && !e.shiftKey) exportModel();
-    else if (kl === "d" && p) duplicate(p);
+    else if (kl === "d" && p && !p.area) duplicate(p);
     else return;
     e.preventDefault();
     return;
@@ -1781,6 +1798,7 @@ document.addEventListener("keydown", (e) => {
   } else if (k === "Escape" && p) select(null);
   else if (!p || (onButton && (k === "Enter" || k === " "))) return;
   else if (k === "Delete" || k === "Backspace") removePlacement(p);
+  else if (p.area && "[{-_]}+=wWcCLl".includes(k)) return;  // size, wrap, face camera, plane: not on an area
   else if ("[{-_".includes(k)) setValue(p, "size", p.size / (e.shiftKey ? 1.01 : 1.1), `key-size:${p.id}`);
   else if ("]}+=".includes(k)) setValue(p, "size", p.size * (e.shiftKey ? 1.01 : 1.1), `key-size:${p.id}`);
   else if (k === "q" || k === "Q") setValue(p, "angle", p.angle - (e.shiftKey ? 1 : 15), `key-angle:${p.id}`);
@@ -1802,6 +1820,92 @@ $("modelfile").addEventListener("change", () => {
   $("modelfile").value = "";
   if (f) loadModel(f);
 });
+
+// --- IT2 mode (it2/it2.js) -------------------------------------------------------------------
+
+export function setIt2() {
+  it2 = true;
+  refresh();
+}
+
+// Opens one of the models that come with the page. True when it is open.
+export async function loadModelUrl(url, name) {
+  try {
+    busy("Loading model…");
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    const buffer = await res.arrayBuffer();
+    await loadModel(new File([buffer], name));
+  } catch (err) {
+    busy(null);
+    say(`Could not load the model: ${err.message}`, true);
+    return false;
+  }
+  return !!mesh && modelName === displayName(name);
+}
+
+// The model's areas, and the one textures go on.
+export function setAreas(list, current = list[0]) {
+  areas = list;
+  currentArea = current || null;
+  refresh();
+}
+
+// The textures for the current area: [{key, name, svg, thumb}], replacing the ones before (and
+// taking those off the model). A texture keeps its color choices while the page is open.
+export function setTextures(list) {
+  const keep = new Set(list.map((t) => t.key));
+  for (const item of library.filter((i) => i.preset)) if (!keep.has(item.key)) dropPreset(item);
+  for (const t of list) {
+    if (library.some((i) => i.preset && i.key === t.key)) continue;
+    try {
+      library.push(Object.assign(
+        { id: uid(), key: t.key, name: t.name, svg: t.svg, created: Date.now(), map: {}, source: null, rev: 0, version: 1, thumbUrl: "", texture: null, preset: true },
+        { art: parseArt(t.svg, t.name), thumbArt: parseArt(t.thumb, t.name) },
+      ));
+      drawThumb(library.at(-1));
+    } catch (err) {
+      console.warn("Texture skipped:", t.name, err);
+    }
+  }
+  refresh();
+}
+function dropPreset(item) {
+  for (const p of placements.filter((q) => q.itemId === item.id)) disposePlacement(p);
+  placements = placements.filter((p) => p.itemId !== item.id);
+  const keep = (snap) => snap.filter((s) => s.itemId !== item.id);
+  undoStack = undoStack.map(keep);
+  redoStack = redoStack.map(keep);
+  if (!placements.some((p) => p.id === selectedId)) selectedId = null;
+  library.splice(library.indexOf(item), 1);
+  item.texture?.dispose();
+  if (selectedItemId === item.id) selectedItemId = null;
+}
+
+// Puts a texture on the current area: exactly centered and sized, painting only that face. The
+// texture already there is swapped (its turn kept).
+function applyToArea(item) {
+  const area = currentArea;
+  if (!mesh || !area) {
+    toast(mesh ? "This model has no area to put textures on." : "The model is still loading.", { error: true });
+    return;
+  }
+  checkpoint();
+  let p = placements.find((q) => q.area === area.id);
+  if (p) p.itemId = item.id;
+  else {
+    p = newPlacement(item, {
+      C: [0, 0, area.z], N: [0, 0, 1], U0: [1, 0, 0], V0: [0, 1, 0], tri: -1, angle: 0,
+      size: item.art.viewBox[2], depth: area.depth ?? 2, maxAngle: 30, area: area.id,
+    });
+    placements.push(p);
+  }
+  selectedId = p.id;
+  selectedItemId = item.id;
+  dropUnusedTextures();
+  flashTile(item.id);
+  refresh();
+}
 
 // --- API for the vectorizer (app.js) ---------------------------------------------------------
 

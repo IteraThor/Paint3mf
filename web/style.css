@@ -623,3 +623,21 @@ body.dragging-art, body.dragging-art * { cursor: grabbing !important; user-selec
 .help dt { white-space: nowrap; }
 .help dd { margin: 0; color: var(--muted); }
 @media (max-width: 760px) { .help-cols { grid-template-columns: 1fr; } }
+
+/* --- IteraThor IT2 workspace (…/#it2): Paint 3D alone, parts from a menu ----------------------- */
+
+.it2-only { display: none; }
+html.it2 .it2-only:not([hidden]) { display: revert; }
+.it2-select {
+  font: inherit; font-size: 13px; font-weight: 600; color: var(--ink); background: var(--bg);
+  border: 1px solid var(--line); border-radius: 8px; padding: 5px 8px; max-width: 220px; min-width: 0;
+}
+.it2-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+html.it2 #vectorize, html.it2 #splitter, html.it2 #studio .stepnum, html.it2 #modelname,
+html.it2 #openmodel, html.it2 #viewdrop, html.it2 #libadd, html.it2 #libhint,
+html.it2 .libdetail .row, html.it2 .viewkeys span:nth-child(n+4) { display: none; }
+html.it2 .desk { grid-template-columns: minmax(0, 1fr); }
+html.it2 .file-meta:has(.fname:not(:empty))::before { display: none; }
+/* Artwork that sits on an area: only rotation and mirror are left to change. */
+.placectl.locked label:has(#dsize), .placectl.locked label:has(#dwrap), .placectl.locked label:has(#dflat),
+.placectl.locked #faceview, .placectl.locked #dupe, .placectl.locked #dadvanced { display: none; }
