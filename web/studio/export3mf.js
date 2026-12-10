@@ -89,7 +89,7 @@ function buildPlain(mesh, name, filaments) {
   const parts = [`<?xml version="1.0" encoding="UTF-8"?>
 <model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:slic3rpe="http://schemas.slic3r.org/3mf/2017/06">
  <metadata name="Title">${esc(name)}</metadata>
- <metadata name="Application">Vectorizer</metadata>
+ <metadata name="Application">Paint3MF</metadata>
  <metadata name="Description">${esc("Filaments: " + filaments.map((h, i) => `${i + 1}=${h}`).join(", "))}</metadata>
  <resources>
   <object id="1" name="${esc(name)}" type="model">
@@ -219,7 +219,7 @@ function buildBambu(mesh, name, filaments, tpl) {
  <metadata name="CreationDate">${date}</metadata>
  <metadata name="ModificationDate">${date}</metadata>
  <metadata name="Title">${esc(name)}</metadata>
- <metadata name="Description">${esc("Painted with Vectorizer. Filaments: " + filaments.map((h, i) => `${i + 1}=${h}`).join(", "))}</metadata>
+ <metadata name="Description">${esc("Painted with Paint3MF. Filaments: " + filaments.map((h, i) => `${i + 1}=${h}`).join(", "))}</metadata>
  <resources>
   <object id="2" p:UUID="00000001-61cb-4c03-9d28-80fed5dfa1dc" type="model">
    <components>
